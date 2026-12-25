@@ -81,3 +81,5 @@ pub mod mixed;
 pub mod abi;
 
 pub mod multi;
+
+pub mod register;
