@@ -114,6 +114,14 @@ pub fn synth(p:&[Op],budget:usize)->(Vec<Op>,usize){
         grammar.push(Op::Add(d,s));grammar.push(Op::Sub(d,s));
         for scale in 0..4 {grammar.push(Op::Lea(d,d,s,scale,0));}
     }}
+    // Derive direct LEA operands and constants from the entry demand.
+    // These candidates are exact one-instruction completions when
+    // their backward observation equals the target.
+    for b in 0..N {for i in 0..N {for scale in 0..4 {
+        let op=Op::Lea(0,b,i,scale,target.constant);
+        if exit.before(op)==target {grammar.insert(0,op);}
+    }}}
+    if target.coeff==[0;N]{grammar.insert(0,Op::Imm(0,target.constant));}
     grammar.extend_from_slice(p);
     let grammar:Vec<_>=grammar.into_iter().map(|o|(o,o.bytes().len())).collect();
     let mut work=0;
@@ -122,6 +130,7 @@ pub fn synth(p:&[Op],budget:usize)->(Vec<Op>,usize){
         if d==target {if used<*cost {*cost=used;*best=path.iter().rev().copied().collect();}return}
         if seen.get(&d).is_some_and(|&old|old<=used){return}
         if seen.len()<4096 {seen.insert(d,used);}
+        if used+2>=*cost{return}
         for &(o,n) in g {
             if used+n>=*cost {continue}
             if *work>=budget{return}
@@ -143,5 +152,16 @@ mod search_tests{
         let (q,w)=synth(&p,10000);
         assert!(w<=10000);
         assert_eq!(q.iter().flat_map(|o|o.bytes()).collect::<Vec<_>>(),vec![0x89,0xf8]);
+    }
+}
+
+#[cfg(test)]
+mod derived_tests {
+    use super::*;
+    #[test]fn fuse_scaled_displacement(){
+        let p=[Op::Mov(0,3),Op::Mul(0,4),Op::Add(0,4),Op::Imm(1,42),Op::Add(0,1)];
+        let (q,w)=synth(&p,100);
+        assert!(w<=100);
+        assert_eq!(q.iter().flat_map(|o|o.bytes()).collect::<Vec<_>>(),vec![0x8d,0x44,0xb7,42]);
     }
 }
