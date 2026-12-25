@@ -466,3 +466,64 @@ fn overwritten_flags_do_not_keep_dead_arithmetic(){
  let(q,_)=optimize(&p,RegionContract{live_out:[true,false,false,false,false],flags_live:true},100).unwrap();
  assert_eq!(q.len(),1);assert!(matches!(q[0],Inst::Pure(Op::Sub(0,4))));
 }
+
+/// Explicit opt-in memory contract. The caller guarantees that every
+/// access in this region is ordinary, nonvolatile, nonfaulting memory,
+/// with no concurrent or external modification during execution.
+/// Without this contract use optimize(), which preserves all accesses.
+#[derive(Clone,Copy,Debug)]
+pub struct OrdinaryMemory;
+/// Forward exact same-address loads from a preceding load or store.
+/// Unknown aliasing, register writes and fences invalidate facts.
+pub fn forward_memory(p:&[Inst],_:OrdinaryMemory)->Result<Vec<Inst>,RegionError>{
+    for &i in p{validate_inst(i)?;}
+    // (base, displacement, register containing the stored/loaded word)
+    let mut fact:Option<(usize,i32,usize)>=None;
+    let mut out=Vec::with_capacity(p.len());
+    for &i in p{
+        match i{
+            Inst::Load{dst,base,offset}=>{
+                if let Some((b,o,r))=fact{
+                    if b==base&&o==offset{
+                        out.push(Inst::Pure(Op::Mov(dst,r)));
+                    }else{out.push(i);}
+                }else{out.push(i);}
+                // A load into its own address register changes the address.
+                fact=if dst==base{None}else{Some((base,offset,dst))};
+            }
+            Inst::Store{src,base,offset}=>{
+                out.push(i);fact=Some((base,offset,src));
+            }
+            Inst::Fence=>{out.push(i);fact=None;}
+            Inst::Pure(o)=>{
+                let d=match o{Op::Mov(d,_)|Op::Add(d,_)|Op::Sub(d,_)|Op::Mul(d,_)|Op::Imm(d,_)|Op::Lea(d,..)=>d};
+                if let Some((b,_,r))=fact{if d==b||d==r{fact=None;}}
+                out.push(i);
+            }
+        }
+    }
+    Ok(out)
+}
+/// Opt-in memory optimization followed by ordinary region synthesis.
+pub fn optimize_ordinary_memory(p:&[Inst],contract:RegionContract,budget:usize,memory:OrdinaryMemory)->Result<(Vec<Inst>,usize),RegionError>{
+    optimize(&forward_memory(p,memory)?,contract,budget)
+}
+#[test]
+fn memory_forwarding_contract(){
+ let p=[Inst::Store{src:3,base:4,offset:128},Inst::Load{dst:0,base:4,offset:128}];
+ let q=forward_memory(&p,OrdinaryMemory).unwrap();
+ assert!(matches!(q[1],Inst::Pure(Op::Mov(0,3))));
+ let c=RegionContract{live_out:[true,false,false,false,false],flags_live:false};
+ assert!(matches!(optimize(&p,c,100).unwrap().0[1],Inst::Load{..}));
+}
+#[test]
+fn memory_forwarding_invalidations(){
+ let store=Inst::Store{src:3,base:4,offset:0};
+ let load=Inst::Load{dst:0,base:4,offset:0};
+ for barrier in [Inst::Fence,Inst::Pure(Op::Mov(4,4)),Inst::Pure(Op::Imm(3,0)),Inst::Store{src:2,base:1,offset:0}]{
+    let q=forward_memory(&[store,barrier,load],OrdinaryMemory).unwrap();
+    assert!(matches!(q[2],Inst::Load{..}));
+ }
+ let q=forward_memory(&[Inst::Load{dst:4,base:4,offset:0},load],OrdinaryMemory).unwrap();
+ assert!(matches!(q[1],Inst::Load{..}));
+}
