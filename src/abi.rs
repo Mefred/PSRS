@@ -125,3 +125,9 @@ mod modular_entry_tests {
 
 #[cfg(test)]
 mod exchange_tests { use super::*; #[test]fn identity(){assert_eq!(compile(Affine{a:1,b:0},100),vec![0x97,0xc3]);} }
+
+ /// Fast size-oriented policy calibrated on the synthetic ablation corpus.
+ /// Explicit compile budgets remain available for other workloads.
+ pub fn compile_fast(target:Affine)->Vec<u8>{
+     compile(target,100)
+ }
