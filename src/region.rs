@@ -477,27 +477,32 @@ pub struct OrdinaryMemory;
 /// Unknown aliasing, register writes and fences invalidate facts.
 pub fn forward_memory(p:&[Inst],_:OrdinaryMemory)->Result<Vec<Inst>,RegionError>{
     for &i in p{validate_inst(i)?;}
-    // (base, displacement, register containing the stored/loaded word)
-    let mut fact:Option<(usize,i32,usize)>=None;
+    // Bounded cache: (base, displacement, register holding the word).
+    // Different bases may alias; same-base disjoint byte ranges cannot.
+    const CAP:usize=16;
+    let mut facts:Vec<(usize,i32,usize)>=Vec::with_capacity(CAP);
     let mut out=Vec::with_capacity(p.len());
     for &i in p{
         match i{
             Inst::Load{dst,base,offset}=>{
-                if let Some((b,o,r))=fact{
-                    if b==base&&o==offset{
-                        out.push(Inst::Pure(Op::Mov(dst,r)));
-                    }else{out.push(i);}
-                }else{out.push(i);}
-                // A load into its own address register changes the address.
-                fact=if dst==base{None}else{Some((base,offset,dst))};
+                let source=facts.iter().find(|&&(b,o,_)|b==base&&o==offset).map(|&(_,_,r)|r);
+                out.push(match source{Some(r)=>Inst::Pure(Op::Mov(dst,r)),None=>i});
+                facts.retain(|&(b,_,r)|b!=dst&&r!=dst);
+                if dst!=base{
+                    if facts.len()==CAP{facts.remove(0);}
+                    facts.push((base,offset,dst));
+                }
             }
             Inst::Store{src,base,offset}=>{
-                out.push(i);fact=Some((base,offset,src));
+                out.push(i);
+                facts.retain(|&(b,o,_)|b==base&&(i64::from(o)-i64::from(offset)).abs()>=4);
+                if facts.len()==CAP{facts.remove(0);}
+                facts.push((base,offset,src));
             }
-            Inst::Fence=>{out.push(i);fact=None;}
+            Inst::Fence=>{out.push(i);facts.clear();}
             Inst::Pure(o)=>{
                 let d=match o{Op::Mov(d,_)|Op::Add(d,_)|Op::Sub(d,_)|Op::Mul(d,_)|Op::Imm(d,_)|Op::Lea(d,..)=>d};
-                if let Some((b,_,r))=fact{if d==b||d==r{fact=None;}}
+                facts.retain(|&(b,_,r)|d!=b&&d!=r);
                 out.push(i);
             }
         }
@@ -548,4 +553,18 @@ fn compile_forwarded_memory(){
  let c=compile_ordinary_function(&p,RegionContract{live_out:[true,false,false,false,false],flags_live:false},100,OrdinaryMemory).unwrap();
  assert_eq!(c.baseline_bytes,13);
  assert_eq!(c.bytes.len(),9);
+}
+
+#[test]
+fn memory_disjoint_and_overlapping_words(){
+ let store=Inst::Store{src:3,base:4,offset:0};
+ let load=Inst::Load{dst:0,base:4,offset:0};
+ for offset in [-8,-4,4,8,128]{
+    let q=forward_memory(&[store,Inst::Store{src:2,base:4,offset},load],OrdinaryMemory).unwrap();
+    assert!(matches!(q[2],Inst::Pure(Op::Mov(0,3))));
+ }
+ for offset in [-3,-2,-1,1,2,3]{
+    let q=forward_memory(&[store,Inst::Store{src:2,base:4,offset},load],OrdinaryMemory).unwrap();
+    assert!(matches!(q[2],Inst::Load{..}));
+ }
 }
