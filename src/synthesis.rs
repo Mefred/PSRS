@@ -64,10 +64,11 @@ fn slot(k:(u32,u64,u64))->usize {
 // Fixed EAX input/output, low 1..32 bits demanded, flags dead.
 // This experimental grammar is deliberately finite.
 #[derive(Clone, Copy, Debug)]
-pub enum Op { Add(i8), Mul(i8), Shift(u8), Neg, Zero, Inc, Dec, Not, Lea3, Lea5, Lea9, AddWide(i32), MulWide(i32) }
+pub enum Op { Add(i8), Mul(i8), Shift(u8), Neg, Zero, Inc, Dec, Not, Lea3, Lea5, Lea9, AddWide(i32), MulWide(i32), Mov(u32) }
 impl Op {
     pub const fn affine(self) -> Affine {
         match self {
+            Self::Mov(v) => Affine{a:0,b:v as u64},
             Self::AddWide(d) => Affine{a:1,b:d as i64 as u64},
             Self::MulWide(s) => Affine{a:s as i64 as u64,b:0},
             Self::Add(d) => Affine { a:1,b:d as i64 as u64 },
@@ -80,9 +81,10 @@ impl Op {
             Self::Lea3 => Affine{a:3,b:0}, Self::Lea5 => Affine{a:5,b:0}, Self::Lea9 => Affine{a:9,b:0},
         }
     }
-    pub const fn len(self) -> usize { match self { Self::Shift(1)|Self::Neg|Self::Zero|Self::Inc|Self::Dec|Self::Not => 2, Self::AddWide(_) => 5, Self::MulWide(_) => 6, _ => 3 } }
+    pub const fn len(self) -> usize { match self { Self::Shift(1)|Self::Neg|Self::Zero|Self::Inc|Self::Dec|Self::Not => 2, Self::AddWide(_) | Self::Mov(_) => 5, Self::MulWide(_) => 6, _ => 3 } }
     pub fn bytes(self) -> Vec<u8> {
         match self {
+            Self::Mov(v) => {let mut b=vec![0xb8];b.extend(v.to_le_bytes());b},
             Self::AddWide(d) => {let mut b=vec![0x05];b.extend(d.to_le_bytes());b},
             Self::MulWide(d) => {let mut b=vec![0x69,0xc0];b.extend(d.to_le_bytes());b},
             Self::Add(d) => vec![0x83,0xc0,d as u8],
@@ -188,6 +190,7 @@ pub fn derive(w:u32,target:Affine)->Vec<Op> {
     if b!=0 {
         p.push(match b {1=>Op::Inc,-1=>Op::Dec,_=>if let Ok(b)=i8::try_from(b){Op::Add(b)}else{Op::AddWide(b)}});
     }
+    if f.a==0 && cost(&p)>5 {p=vec![Op::Mov(f.b as u32)];}
     // NOT is a compact special case of -x-1.
     if f== (Affine{a:u64::MAX,b:u64::MAX}).project(w) && cost(&p)>2 {p=vec![Op::Not];}
     assert_eq!(p.iter().fold(identity(w),|v,o|compose(o.affine(),v,w)),f);
@@ -321,5 +324,17 @@ mod dynamic_tests {
                 assert!(cost(&s.best)<=cost(&derive(w,f)));
             }
         }}
+    }
+}
+
+#[cfg(test)]
+mod constant_tests {
+    use super::*;
+    #[test]
+    fn constant_encoding() {
+        let p=derive(32,Affine{a:0,b:0x12345678});
+        assert_eq!(cost(&p),5);
+        assert_eq!(p[0].bytes(),vec![0xb8,0x78,0x56,0x34,0x12]);
+        assert_eq!(cost(&derive(32,Affine{a:0,b:0})),2);
     }
 }
