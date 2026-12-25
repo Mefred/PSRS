@@ -69,3 +69,5 @@ mod tests {
         assert_eq!((a.base,b.base),(2,0));
     }
 }
+
+pub mod synthesis;
