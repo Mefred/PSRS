@@ -158,3 +158,30 @@ fn native_two_input_functions(){
         }
     }
 }
+
+#[test]
+fn native_register_regions(){
+    use psrs::register::{self,Op as R};
+    for k in [0,1,3,37,128,u32::MAX] {for c in [0,1,42,128,0x12345678,u32::MAX] {for scale in 0..4 {
+        let p=[R::Mov(0,4),R::Mul(0,k),R::Lea(1,3,2,scale,c),R::Add(0,1)];
+        let(q,w)=register::synth(&p,1000);
+        assert!(w<=1000);
+        let mut code:Vec<u8>=q.iter().flat_map(|o|o.bytes()).collect();
+        assert!(code.len()<=p.iter().map(|o|o.bytes().len()).sum::<usize>());
+        code.push(0xc3);
+        unsafe {
+            let mem=mmap(std::ptr::null_mut(),4096,3,0x22,-1,0);
+            assert_ne!(mem as isize,-1);
+            std::ptr::copy_nonoverlapping(code.as_ptr(),mem.cast::<u8>(),code.len());
+            assert_eq!(mprotect(mem,4096,5),0);
+            let f:extern "C" fn(u32,u32,u32)->u32=std::mem::transmute(mem);
+            let mut x=123456789u32;
+            for _ in 0..128 {
+                x=x.wrapping_mul(1664525).wrapping_add(1013904223);
+                let y=x.rotate_left(11);let z=x.rotate_right(7)^0xabcdef01;
+                assert_eq!(f(x,y,z),x.wrapping_mul(k).wrapping_add(y).wrapping_add(z<<scale).wrapping_add(c));
+            }
+            assert_eq!(munmap(mem,4096),0);
+        }
+    }}}
+}
