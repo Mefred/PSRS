@@ -210,3 +210,30 @@ fn native_constructive_signed_factors(){
   }}
  }
 }
+
+#[test]
+fn native_modular_residuals(){
+ use psrs::multi::{Affine2,synth};
+ for k in [3u32,23,127,(-37i32) as u32]{
+  for a in [0x55555555u32,0x80000001,0xffffffff,0x12345678]{
+   for b in [0xaaaaaaab_u32,0x7fffffff,0x87654321,17]{
+    let target=Affine2{x:k,y:k.wrapping_mul(a),c:k.wrapping_mul(b)};
+    let (code,w)=synth(target,0);assert_eq!(w,0);
+    unsafe{
+     let mem=mmap(std::ptr::null_mut(),4096,3,0x22,-1,0);
+     assert_ne!(mem as isize,-1);
+     std::ptr::copy_nonoverlapping(code.as_ptr(),mem.cast::<u8>(),code.len());
+     assert_eq!(mprotect(mem,4096,5),0);
+     let f:extern "C" fn(u32,u32)->u32=std::mem::transmute(mem);
+     let mut x=123456789u32;
+     for _ in 0..128{
+      x=x.wrapping_mul(1664525).wrapping_add(1013904223);
+      let y=x.rotate_left(13)^0x87654321;
+      assert_eq!(f(x,y),target.eval(x,y));
+     }
+     assert_eq!(munmap(mem,4096),0);
+    }
+   }
+  }
+ }
+}
