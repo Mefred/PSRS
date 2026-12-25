@@ -646,6 +646,18 @@ pub mod wide {
         assert!(!bytes.starts_with(&[0x48,0x83,0xec]));
         assert!(!bytes.starts_with(&[0x48,0x81,0xec]));
     }
+    #[test]
+    fn immediate_only_constants_do_not_spill(){
+        use Ssa::*;
+        let mut p=vec![Arg(0)];
+        for i in 1..=32{p.push(Const(i));}
+        let mut x=0;
+        for i in 1..=32{p.push(Add(x,i));x=p.len()-1;}
+        let bytes=compile_ssa(&p).unwrap();
+        assert!(!bytes.starts_with(&[0x48,0x83,0xec]));
+        assert!(!bytes.starts_with(&[0x48,0x81,0xec]));
+        assert!(bytes.len()<=132);
+    }
     /// Canonicalize pure integer SSA before liveness analysis. Aliases
     /// retain the original value index; the final copy is represented
     /// as an addition of zero if the result aliases an earlier node.
