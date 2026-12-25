@@ -254,23 +254,33 @@ pub mod wide {
     /// Exact modular residuals for two independent arguments.
     pub fn compile2(f:Affine2,budget:usize)->(Vec<u8>,usize){
         let mut best=direct2(f);let mut work=0;
-        let mut ops=Vec::new();
-        for k in (1..=(f.x|f.y|f.c).trailing_zeros().min(63)).rev(){ops.push(Op::Shift(k as u8));}
-        for k in [3,5,7,9,11,13,17,23,31,63,127,-3,-5,-7]{ops.push(Op::Mul(k));}
-        ops.extend([Op::Neg,Op::Not]);
-        if let Ok(k)=i32::try_from(f.c as i64){if k!=0{ops.push(Op::Add(k));}}
-        for o in ops.into_iter().take(budget){
-            work+=1;let step=o.affine();
-            let Some(x)=preimage(64,step.a,f.x) else{continue};
-            let Some(y)=preimage(64,step.a,f.y) else{continue};
-            let Some(c)=preimage(64,step.a,f.c.wrapping_sub(step.b)) else{continue};
-            let g=Affine2{x:x.base,y:y.base,c:c.base};
-            assert_eq!(g.x.wrapping_mul(step.a),f.x);
-            assert_eq!(g.y.wrapping_mul(step.a),f.y);
-            assert_eq!(g.c.wrapping_mul(step.a).wrapping_add(step.b),f.c);
-            let mut p=direct2(g);p.extend(o.bytes());
-            if p.len()<best.len(){best=p;}
+        fn search(f:Affine2,tail:&[u8],depth:u8,budget:usize,work:&mut usize,best:&mut Vec<u8>){
+            if depth==0||tail.len()+2>=best.len()||*work>=budget{return}
+            let baseline=direct2(f).len();
+            let mut ops=Vec::new();
+            for k in (1..=(f.x|f.y|f.c).trailing_zeros().min(63)).rev(){ops.push(Op::Shift(k as u8));}
+            for k in [3,5,7,9,11,13,17,23,31,63,127,-3,-5,-7]{ops.push(Op::Mul(k));}
+            ops.extend([Op::Neg,Op::Not]);
+            if let Ok(k)=i32::try_from(f.c as i64){if k!=0{ops.push(Op::Add(k));}}
+            for o in ops{
+                if *work>=budget{return}
+                *work+=1;let step=o.affine();
+                let Some(x)=preimage(64,step.a,f.x) else{continue};
+                let Some(y)=preimage(64,step.a,f.y) else{continue};
+                let Some(c)=preimage(64,step.a,f.c.wrapping_sub(step.b)) else{continue};
+                let g=Affine2{x:x.base,y:y.base,c:c.base};
+                if g==f{continue}
+                assert_eq!(g.x.wrapping_mul(step.a),f.x);
+                assert_eq!(g.y.wrapping_mul(step.a),f.y);
+                assert_eq!(g.c.wrapping_mul(step.a).wrapping_add(step.b),f.c);
+                let mut suffix=o.bytes();suffix.extend(tail);
+                if suffix.len()+2>=best.len(){continue}
+                let mut p=direct2(g);let cost=p.len();p.extend(&suffix);
+                if p.len()<best.len(){*best=p;}
+                if cost<baseline{search(g,&suffix,depth-1,budget,work,best);}
+            }
         }
+        search(f,&[],3,budget,&mut work,&mut best);
         best.push(0xc3);(best,work)
     }
     #[test]
