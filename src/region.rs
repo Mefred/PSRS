@@ -105,58 +105,39 @@ pub fn optimize_cfg(blocks:&[Block],exit:RegionContract,budget:usize)->Result<(V
             _=>{}
         }
     }
-    // Backward may-liveness fixed point. Opaque memory effects observe
-    // every register; pure instructions expose exact register dependencies.
-    for b in blocks{for &i in &b.instructions{if let Inst::Pure(o)=i{o.validate().map_err(CfgError::Region)?;}}}
-    let mut live=vec![[false;N];blocks.len()];
-    let outgoing=|t:Terminator,live:&[[bool;N]]|match t{
-        Terminator::Return=>exit.live_out,
+    for b in blocks{for &i in &b.instructions{validate_inst(i).map_err(CfgError::Region)?;}}
+    type Live=([bool;N],[bool;N],bool);
+    let mut live:Vec<Live>=vec![([false;N],[false;N],false);blocks.len()];
+    let outgoing=|t:Terminator,live:&[Live]|match t{
+        Terminator::Return=>(exit.live_out,[false;N],exit.flags_live),
         Terminator::Jump(t)=>live[t],
-        Terminator::Branch{yes,no}=>std::array::from_fn(|i|live[yes][i]||live[no][i]),
+        Terminator::Branch{yes,no}=>(
+            std::array::from_fn(|i|live[yes].0[i]||live[no].0[i]),
+            std::array::from_fn(|i|live[yes].1[i]||live[no].1[i]),true),
     };
+    // Monotone backward dataflow, including address high halves.
     loop{
         let mut changed=false;
         for (i,b) in blocks.iter().enumerate().rev(){
-            let mut l=outgoing(b.terminator,&live);
-            for &inst in b.instructions.iter().rev(){
-                match inst{
-                    Inst::Pure(o)=>{
-                        // Flags remain conservatively live at every block boundary.
-                        if matches!(o,Op::Add(..)|Op::Sub(..)|Op::Mul(..)){l=[true;N];continue}
-                        let mut before=[false;N];
-                        for j in 0..N{if l[j]{
-                            let mut coeff=[0;N];coeff[j]=1;
-                            let d=register::Demand{coeff,constant:0}.before(o);
-                            for k in 0..N{before[k]|=d.coeff[k]!=0;}
-                        }}
-                        l=before;
-                    }
-                    _=>l=[true;N],
-                }
-            }
+            let (mut low,mut high,mut flags)=outgoing(b.terminator,&live);
+            for &inst in b.instructions.iter().rev(){transfer(inst,&mut low,&mut high,&mut flags);}
+            let l=(low,high,flags);
             if l!=live[i]{live[i]=l;changed=true;}
         }
         if !changed{break}
     }
     let mut result=Vec::with_capacity(blocks.len());let mut work=0;
-    // A successor may consume upper register bits as an address. Until
-    // full-width liveness exists, preserve all non-return blocks whenever
-    // the graph contains memory operations.
-    let has_memory=blocks.iter().any(|b|b.instructions.iter().any(|i|matches!(i,Inst::Load{..}|Inst::Store{..})));
     for b in blocks{
-        if has_memory && b.terminator!=Terminator::Return{
-            for &i in &b.instructions{match i{
-                Inst::Load{dst,base,..} if dst>=N||base>=N=>return Err(CfgError::Region(RegionError::InvalidRegister)),
-                Inst::Store{src,base,..} if src>=N||base>=N=>return Err(CfgError::Region(RegionError::InvalidRegister)),
-                _=>{}
-            }}
-            result.push(b.clone());continue
-        }
-        let contract=match b.terminator{
-            Terminator::Return=>exit,
-            _=>RegionContract{live_out:outgoing(b.terminator,&live),flags_live:true}
+        let (mut low,mut high,mut flags)=outgoing(b.terminator,&live);
+        let contract=RegionContract{live_out:low,flags_live:flags};
+        let(q,w)=if high.iter().any(|&v|v){
+            // Low-word synthesis cannot yet guarantee high-half outputs.
+            let mut kept=Vec::new();
+            for &i in b.instructions.iter().rev(){if transfer(i,&mut low,&mut high,&mut flags){kept.push(i);}}
+            kept.reverse();(kept,0)
+        }else{
+            optimize(&b.instructions,contract,budget-work).map_err(CfgError::Region)?
         };
-        let(q,w)=optimize(&b.instructions,contract,budget-work).map_err(CfgError::Region)?;
         result.push(Block{instructions:q,terminator:b.terminator});work+=w;
     }
     Ok((result,work))
@@ -448,4 +429,15 @@ fn removes_dead_write_before_memory(){
  let p=[Inst::Pure(Op::Imm(2,99)),Inst::Pure(Op::Mov(4,4)),Inst::Load{dst:0,base:4,offset:0}];
  let(q,_)=optimize(&p,RegionContract{live_out:[true,false,false,false,false],flags_live:false},100).unwrap();
  assert_eq!(q.len(),2);assert!(matches!(q[0],Inst::Pure(Op::Mov(4,4))));
+}
+
+#[test]
+fn cfg_memory_liveness_removes_unrelated_write(){
+ let p=[
+    Block{instructions:vec![Inst::Pure(Op::Imm(2,99)),Inst::Pure(Op::Mov(4,4))],terminator:Terminator::Jump(1)},
+    Block{instructions:vec![Inst::Load{dst:0,base:4,offset:0}],terminator:Terminator::Return}
+ ];
+ let(q,_)=optimize_cfg(&p,RegionContract{live_out:[true,false,false,false,false],flags_live:false},100).unwrap();
+ assert_eq!(q[0].instructions.len(),1);
+ assert!(matches!(q[0].instructions[0],Inst::Pure(Op::Mov(4,4))));
 }
