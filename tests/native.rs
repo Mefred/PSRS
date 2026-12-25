@@ -475,14 +475,15 @@ fn native_wide_program(){
  let mut seed=0x123456789abcdef0u64;
  let mut next=||{seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);seed^(seed>>31)};
  for i in 0..512{
-    let coeff:[u64;6]=std::array::from_fn(|j|match (i+j)%4{0=>0,1=>1,2=>next()%255,_=>next()});
-    let c=next();
+    let shift=if i%2==0{(i%63)+1}else{0};
+    let coeff:[u64;6]=std::array::from_fn(|j|(match (i+j)%4{0=>0,1=>1,2=>next()%255,_=>next()})<<shift);
+    let c=next()<<shift;
     let mut program=vec![Value::Constant(c)];let mut acc=0;
     for (j,&k) in coeff.iter().enumerate(){
         let a=program.len();program.push(Value::Arg(j as u8));program.push(Value::Scale(a,k));
         program.push(Value::Add(acc,a+1));acc=a+2;
     }
-    let p=compile_program(&program,100).unwrap();assert!(p.transitions<=100);
+    let p=compile_program(&program,100).unwrap();assert!(p.transitions<=100);assert!(p.bytes.len()<=compile_program(&program,0).unwrap().bytes.len());
     unsafe{
         let mem=mmap(std::ptr::null_mut(),4096,3,0x22,-1,0);assert_ne!(mem as isize,-1);
         std::ptr::copy_nonoverlapping(p.bytes.as_ptr(),mem.cast::<u8>(),p.bytes.len());
