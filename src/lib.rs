@@ -573,7 +573,8 @@ pub mod wide {
             for owner in &mut owners{if owner.is_some_and(|j:usize|last[j]<i){*owner=None;}}
             // Reuse a dying left operand in place. The right operand
             // remains readable, including when both operands alias.
-            if let Some((left,_))=program[i].operands(){
+            if let Some((a,b))=program[i].operands(){
+                let left=if !matches!(program[i],Ssa::Sub(..))&&matches!(program[a],Ssa::Const(c) if c==c as i32 as i64 as u64)&&!matches!(program[b],Ssa::Const(c) if c==c as i32 as i64 as u64){b}else{a};
                 if last[left]==i{if let Location::Reg(r)=loc[left]{
                     if r!=11{
                     let k=regs.iter().position(|&v|v==r).unwrap();
@@ -598,7 +599,7 @@ pub mod wide {
             let dst=match loc[i]{Location::Reg(r)=>r,Location::Stack(_)=>11};
             match v{
                 Ssa::Arg(a)=>mov(&mut p,dst,[7,6,2,1,8,9][a as usize]),
-                Ssa::Const(c)=>{if c<=u32::MAX as u64{if dst>=8{p.push(0x41)}p.push(0xb8|(dst&7));p.extend((c as u32).to_le_bytes());}else{p.extend([0x48|(dst>>3),0xb8|(dst&7)]);p.extend(c.to_le_bytes());}}
+                Ssa::Const(c)=>{if c==0{if dst>=8{p.push(0x45)}p.extend([0x31,0xc0|((dst&7)<<3)|(dst&7)]);}else if c<=u32::MAX as u64{if dst>=8{p.push(0x41)}p.push(0xb8|(dst&7));p.extend((c as u32).to_le_bytes());}else if c==c as i32 as i64 as u64{p.extend([0x48|(dst>>3),0xc7,0xc0|(dst&7)]);p.extend((c as u32).to_le_bytes());}else{p.extend([0x48|(dst>>3),0xb8|(dst&7)]);p.extend(c.to_le_bytes());}}
                 _=>{
                     let (a,b)=v.operands().unwrap();
                     // Immediate operands are legal only when the full
