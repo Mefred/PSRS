@@ -39,6 +39,28 @@ pub fn compile(target:Affine,budget:usize)->Vec<u8>{
             else {let mut p=vec![0x8d,0x84,sib];p.extend((f.b as u32).to_le_bytes());consider(p);}
         }
     }
+    // Retain the original input in EDI while building a coefficient in EAX.
+    // Solve a = 2^s*k + 1 or a = k + 2^s directly.
+    // Both forms use a three-byte SIB LEA, without a scratch register.
+    for scale in 0..=3u8 {
+        let m=1u32<<scale;
+        let a=f.a as u32;
+        let mut candidates=Vec::new();
+        if a.wrapping_sub(1)%m==0 {
+            candidates.push((a.wrapping_sub(1)/m,(scale<<6)|7));
+        }
+        candidates.push((a.wrapping_sub(m),(scale<<6)|0x38));
+        for (k,sib) in candidates {
+            if let Ok(k)=i8::try_from(k as i32) {
+                let mut p=vec![0x6b,0xc7,k as u8];
+                let d=f.b as i32;
+                if d==0 {p.extend([0x8d,0x04,sib]);}
+                else if let Ok(d)=i8::try_from(d){p.extend([0x8d,0x44,sib,d as u8]);}
+                else {p.extend([0x8d,0x84,sib]);p.extend(d.to_le_bytes());}
+                consider(p);
+            }
+        }
+    }
     best.push(0xc3);best
 }
 #[cfg(test)]
@@ -50,5 +72,15 @@ mod tests {
         assert_eq!(compile(Affine{a:37,b:0},100),vec![0x6b,0xc7,37,0xc3]);
         assert_eq!(compile(Affine{a:1,b:42},100),vec![0x8d,0x47,42,0xc3]);
         assert_eq!(compile(Affine{a:0,b:0},100),vec![0x31,0xc0,0xc3]);
+    }
+}
+
+#[cfg(test)]
+mod two_register_tests {
+    use super::*;
+    #[test]
+    fn scaled_coefficient_with_displacement(){
+        // 1001*x+42 = 8*(125*x)+x+42.
+        assert_eq!(compile(Affine{a:1001,b:42},1000).len(),8);
     }
 }
