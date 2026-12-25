@@ -24,13 +24,13 @@ impl ResidualStep {
             b:(b>>t).wrapping_mul(self.inverse)&mask}))
     }
 }
-const fn steps()->[ResidualStep;11] {
-    let mut out=[ResidualStep::new(Affine{a:0,b:0});11];
+const fn steps()->[ResidualStep;OPS.len()] {
+    let mut out=[ResidualStep::new(Affine{a:0,b:0});OPS.len()];
     let mut i=0;
-    while i<11 {out[i]=ResidualStep::new(OPS[i].affine()); i+=1;}
+    while i<OPS.len() {out[i]=ResidualStep::new(OPS[i].affine()); i+=1;}
     out
 }
-const STEPS:[ResidualStep;11]=steps();
+const STEPS:[ResidualStep;OPS.len()]=steps();
 
 type Entry = ((u32,u64,u64),usize);
 const MEMO_SLOTS: usize = 128;
@@ -43,7 +43,7 @@ fn slot(k:(u32,u64,u64))->usize {
 // Fixed EAX input/output, low 1..32 bits demanded, flags dead.
 // This experimental grammar is deliberately finite.
 #[derive(Clone, Copy, Debug)]
-pub enum Op { Add(i8), Mul(i8), Shift(u8), Neg, Zero }
+pub enum Op { Add(i8), Mul(i8), Shift(u8), Neg, Zero, Inc, Dec, Not, Lea3, Lea5, Lea9 }
 impl Op {
     pub const fn affine(self) -> Affine {
         match self {
@@ -52,9 +52,12 @@ impl Op {
             Self::Shift(s) => Affine { a:1u64<<s,b:0 },
             Self::Neg => Affine { a:u64::MAX,b:0 },
             Self::Zero => Affine { a:0,b:0 },
+            Self::Inc => Affine{a:1,b:1}, Self::Dec => Affine{a:1,b:u64::MAX},
+            Self::Not => Affine{a:u64::MAX,b:u64::MAX},
+            Self::Lea3 => Affine{a:3,b:0}, Self::Lea5 => Affine{a:5,b:0}, Self::Lea9 => Affine{a:9,b:0},
         }
     }
-    pub fn len(self) -> usize { match self { Self::Shift(1)|Self::Neg|Self::Zero => 2, _ => 3 } }
+    pub fn len(self) -> usize { match self { Self::Shift(1)|Self::Neg|Self::Zero|Self::Inc|Self::Dec|Self::Not => 2, _ => 3 } }
     pub fn bytes(self) -> Vec<u8> {
         match self {
             Self::Add(d) => vec![0x83,0xc0,d as u8],
@@ -63,11 +66,13 @@ impl Op {
             Self::Shift(s) => vec![0xc1,0xe0,s],
             Self::Neg => vec![0xf7,0xd8],
             Self::Zero => vec![0x31,0xc0],
+            Self::Inc => vec![0xff,0xc0], Self::Dec => vec![0xff,0xc8], Self::Not => vec![0xf7,0xd0],
+            Self::Lea3 => vec![0x8d,0x04,0x40], Self::Lea5 => vec![0x8d,0x04,0x80], Self::Lea9 => vec![0x8d,0x04,0xc0],
         }
     }
 }
 pub const OPS: &[Op] = &[Op::Zero,Op::Neg,Op::Shift(1),Op::Shift(2),Op::Shift(3),
-    Op::Add(1),Op::Add(-1),Op::Add(3),Op::Mul(3),Op::Mul(5),Op::Mul(7)];
+    Op::Add(1),Op::Add(-1),Op::Add(3),Op::Mul(3),Op::Mul(5),Op::Mul(7),Op::Inc,Op::Dec,Op::Not,Op::Lea3,Op::Lea5,Op::Lea9];
 pub fn compose(outer: Affine, inner: Affine, w:u32) -> Affine {
     if w==0 { return Affine{a:0,b:0}; }
     Affine { a:outer.a.wrapping_mul(inner.a),
