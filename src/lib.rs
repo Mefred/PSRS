@@ -557,7 +557,7 @@ pub mod wide {
         let mut materialize=vec![false;n];materialize[n-1]=true;
         for &v in program{
             if let Some((a,b))=v.operands(){
-                let fits=|i:usize|matches!(program[i],Ssa::Const(c) if c==c as i32 as i64 as u64);
+                let fits=|i:usize|matches!(program[i],Ssa::Const(c) if c==c as i32 as i64 as u64||matches!(v,Ssa::Mul(..))&&c.is_power_of_two());
                 if fits(b){materialize[a]=true;}
                 else if !matches!(v,Ssa::Sub(..))&&fits(a){materialize[b]=true;}
                 else{materialize[a]=true;materialize[b]=true;}
@@ -574,7 +574,7 @@ pub mod wide {
             // Reuse a dying left operand in place. The right operand
             // remains readable, including when both operands alias.
             if let Some((a,b))=program[i].operands(){
-                let left=if !matches!(program[i],Ssa::Sub(..))&&matches!(program[a],Ssa::Const(c) if c==c as i32 as i64 as u64)&&!matches!(program[b],Ssa::Const(c) if c==c as i32 as i64 as u64){b}else{a};
+                let left=if !matches!(program[i],Ssa::Sub(..))&&matches!(program[a],Ssa::Const(c) if c==c as i32 as i64 as u64||matches!(program[i],Ssa::Mul(..))&&c.is_power_of_two())&&!matches!(program[b],Ssa::Const(c) if c==c as i32 as i64 as u64||matches!(program[i],Ssa::Mul(..))&&c.is_power_of_two()){b}else{a};
                 if last[left]==i{if let Location::Reg(r)=loc[left]{
                     if r!=11{
                     let k=regs.iter().position(|&v|v==r).unwrap();
