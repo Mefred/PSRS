@@ -367,6 +367,42 @@ pub mod wide {
         assert_eq!(p.len(),10);assert_eq!(w,2);
         assert!(p.len()<=compile_routing(&d).unwrap().len());
     }
+    /// A typed compiler-facing expression for the supported full-width
+    /// semantic domains. All operations wrap modulo 2^64.
+    #[derive(Clone,Debug,PartialEq,Eq)]
+    pub enum Expression {
+        Affine(Affine),
+        Affine2(Affine2),
+        Routing([Bit;64]),
+    }
+    #[derive(Clone,Debug,PartialEq,Eq)]
+    pub struct Compilation {
+        pub bytes:Vec<u8>,
+        pub baseline_bytes:usize,
+        pub transitions:usize,
+    }
+    #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+    pub enum CompileError { InvalidRouting }
+    /// Unified entry point with a shared transition budget and explicit
+    /// error reporting. Output is a raw SysV x86-64 leaf function.
+    pub fn compile_expression(e:&Expression,budget:usize)->Result<Compilation,CompileError>{
+        let (baseline,bytes,transitions)=match e{
+            Expression::Affine(f)=>{let b=compile(*f,0).0;let(p,w)=compile(*f,budget);(b,p,w)}
+            Expression::Affine2(f)=>{let b=compile2(*f,0).0;let(p,w)=compile2(*f,budget);(b,p,w)}
+            Expression::Routing(d)=>{let b=compile_routing(d).ok_or(CompileError::InvalidRouting)?;let(p,w)=synth_routing(d,budget).ok_or(CompileError::InvalidRouting)?;(b,p,w)}
+        };
+        let baseline_bytes=baseline.len();
+        let bytes=if bytes.len()<=baseline_bytes{bytes}else{baseline};
+        Ok(Compilation{bytes,baseline_bytes,transitions})
+    }
+    #[test]
+    fn expression_contract(){
+        let e=Expression::Affine2(Affine2{x:1,y:4,c:7});
+        let p=compile_expression(&e,0).unwrap();
+        assert_eq!(p.bytes.len(),6);assert_eq!(p.transitions,0);
+        let mut d=[Bit::Any;64];d[0]=Bit::Input(64,false);
+        assert_eq!(compile_expression(&Expression::Routing(d),10),Err(CompileError::InvalidRouting));
+    }
     /// Two independent full-width SysV arguments, RDI and RSI.
     #[derive(Clone,Copy,Debug,PartialEq,Eq)]
     pub struct Affine2 {pub x:u64,pub y:u64,pub c:u64}
