@@ -367,6 +367,21 @@ pub mod wide {
         assert_eq!(p.len(),10);assert_eq!(w,2);
         assert!(p.len()<=compile_routing(&d).unwrap().len());
     }
+    /// Compose a full-width affine transform followed by a bit routing
+    /// transform. Preserve RDI for the routing stage via a register move.
+    pub fn compile_mixed(f:Affine,d:&[Bit;64],budget:usize)->Option<(Vec<u8>,usize)>{
+        let (mut p,w)=compile(f,budget/2);
+        let (q,v)=synth_routing(d,budget-w)?;
+        // Constant and identity routing permit eliminating a whole stage.
+        if d.iter().all(|b|!matches!(b,Bit::Input(..))){
+            return Some((compile_routing(d)?,w+v))
+        }
+        if d.iter().enumerate().all(|(i,b)|*b==Bit::Any||*b==Bit::Input(i as u8,false)){
+            return Some((p,w+v))
+        }
+        p.pop();p.extend([0x48,0x89,0xc7]);p.extend(q);
+        Some((p,w+v))
+    }
     /// A typed compiler-facing expression for the supported full-width
     /// semantic domains. All operations wrap modulo 2^64.
     #[derive(Clone,Debug,PartialEq,Eq)]
@@ -374,6 +389,7 @@ pub mod wide {
         Affine(Affine),
         Affine2(Affine2),
         Routing([Bit;64]),
+        Mixed(Affine,[Bit;64]),
     }
     #[derive(Clone,Debug,PartialEq,Eq)]
     pub struct Compilation {
@@ -389,6 +405,7 @@ pub mod wide {
         let (baseline,bytes,transitions)=match e{
             Expression::Affine(f)=>{let b=compile(*f,0).0;let(p,w)=compile(*f,budget);(b,p,w)}
             Expression::Affine2(f)=>{let b=compile2(*f,0).0;let(p,w)=compile2(*f,budget);(b,p,w)}
+            Expression::Mixed(f,d)=>{let b=compile_mixed(*f,d,0).ok_or(CompileError::InvalidRouting)?.0;let(p,w)=compile_mixed(*f,d,budget).ok_or(CompileError::InvalidRouting)?;(b,p,w)}
             Expression::Routing(d)=>{let b=compile_routing(d).ok_or(CompileError::InvalidRouting)?;let(p,w)=synth_routing(d,budget).ok_or(CompileError::InvalidRouting)?;(b,p,w)}
         };
         let baseline_bytes=baseline.len();
