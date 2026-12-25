@@ -336,3 +336,29 @@ fn native_ordinary_memory_randomized(){
     }
  }
 }
+
+#[test]
+fn native_wide_affine(){
+ let mut seed=0x123456789abcdef0u64;
+ let mut next=||{seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);seed};
+ let mut targets=Vec::new();
+ for _ in 0..256{
+    let a=next();let b=next();let shift=(a%64) as u32;
+    targets.extend([(a,b),(a%127,b%127),(a.wrapping_shl(shift),b.wrapping_shl(shift)),(0,b)]);
+ }
+ for a in [0,1,2,3,u64::MAX,1<<63]{for b in [0,1,u64::MAX,1<<63,0xffffffff,0x80000000]{targets.push((a,b));}}
+ for (a,b) in targets{
+    let target=psrs::Affine{a,b};
+    let (code,w)=psrs::wide::compile(target,100);
+    assert!(w<=100);assert!(code.len()<=psrs::wide::compile(target,0).0.len());
+    unsafe{
+        let mem=mmap(std::ptr::null_mut(),4096,3,0x22,-1,0);assert_ne!(mem as isize,-1);
+        std::ptr::copy_nonoverlapping(code.as_ptr(),mem.cast::<u8>(),code.len());
+        assert_eq!(mprotect(mem,4096,5),0);
+        let f:extern "C" fn(u64)->u64=std::mem::transmute(mem);
+        for x in [0,1,u64::MAX,1<<63,0xffffffff,0x100000000]{assert_eq!(f(x),a.wrapping_mul(x).wrapping_add(b));}
+        for _ in 0..64{let x=next();assert_eq!(f(x),a.wrapping_mul(x).wrapping_add(b));}
+        assert_eq!(munmap(mem,4096),0);
+    }
+ }
+}
