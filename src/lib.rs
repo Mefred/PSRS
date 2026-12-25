@@ -575,6 +575,15 @@ pub mod wide {
                 loc.push(Location::Stack((slot*8) as u32));
             }
         }
+        let mut materialize=vec![false;n];materialize[n-1]=true;
+        for &v in program{
+            if let Some((a,b))=v.operands(){
+                let fits=|i:usize|matches!(program[i],Ssa::Const(c) if c==c as i32 as i64 as u64);
+                if fits(b){materialize[a]=true;}
+                else if !matches!(v,Ssa::Sub(..))&&fits(a){materialize[b]=true;}
+                else{materialize[a]=true;materialize[b]=true;}
+            }
+        }
         let frame=(slots.len()*8) as u32;
         let mut p=Vec::new();
         if frame!=0{if frame<=127{p.extend([0x48,0x83,0xec,frame as u8]);}else{p.extend([0x48,0x81,0xec]);p.extend(frame.to_le_bytes());}}
@@ -582,12 +591,35 @@ pub mod wide {
         fn load(p:&mut Vec<u8>,dst:u8,l:Location){match l{Location::Reg(r)=>mov(p,dst,r),Location::Stack(d)=>{p.extend([0x48|((dst>>3)<<2),0x8b,(if d==0{0x04}else if d<=127{0x44}else{0x84})|((dst&7)<<3),0x24]);if d!=0{if d<=127{p.push(d as u8)}else{p.extend(d.to_le_bytes())}}}}}
         fn save(p:&mut Vec<u8>,l:Location,src:u8){match l{Location::Reg(r)=>mov(p,r,src),Location::Stack(d)=>{p.extend([0x48|((src>>3)<<2),0x89,(if d==0{0x04}else if d<=127{0x44}else{0x84})|((src&7)<<3),0x24]);if d!=0{if d<=127{p.push(d as u8)}else{p.extend(d.to_le_bytes())}}}}}
         for (i,&v) in program.iter().enumerate(){
+            if matches!(v,Ssa::Const(_))&&!materialize[i]{continue}
             let dst=match loc[i]{Location::Reg(r)=>r,Location::Stack(_)=>11};
             match v{
                 Ssa::Arg(a)=>mov(&mut p,dst,[7,6,2,1,8,9][a as usize]),
                 Ssa::Const(c)=>{if c<=u32::MAX as u64{if dst>=8{p.push(0x41)}p.push(0xb8|(dst&7));p.extend((c as u32).to_le_bytes());}else{p.extend([0x48|(dst>>3),0xb8|(dst&7)]);p.extend(c.to_le_bytes());}}
                 _=>{
-                    let (a,b)=v.operands().unwrap();load(&mut p,dst,loc[a]);
+                    let (a,b)=v.operands().unwrap();
+                    // Immediate operands are legal only when the full
+                    // 64-bit value equals the sign-extended encoding.
+                    let imm=if let Ssa::Const(c)=program[b]{Some((a,c))}
+                        else if !matches!(v,Ssa::Sub(..)){if let Ssa::Const(c)=program[a]{Some((b,c))}else{None}}else{None};
+                    if let Some((src,c))=imm{
+                        if c==(c as i32 as i64 as u64){
+                            load(&mut p,dst,loc[src]);
+                            let short=c==(c as i8 as i64 as u64);
+                            p.push(0x48|(dst>>3));
+                            if matches!(v,Ssa::Mul(..)){
+                                // IMUL reg,reg,imm: both REX.R and REX.B.
+                                if dst>=8{*p.last_mut().unwrap()|=4;}
+                                p.extend([if short{0x6b}else{0x69},0xc0|((dst&7)<<3)|(dst&7)]);
+                            }else{
+                                let ext=match v{Ssa::Add(..)=>0,Ssa::Or(..)=>1,Ssa::And(..)=>4,Ssa::Sub(..)=>5,Ssa::Xor(..)=>6,_=>unreachable!()};
+                                p.extend([if short{0x83}else{0x81},0xc0|(ext<<3)|(dst&7)]);
+                            }
+                            if short{p.push(c as u8)}else{p.extend((c as u32).to_le_bytes());}
+                            save(&mut p,loc[i],dst);continue
+                        }
+                    }
+                    load(&mut p,dst,loc[a]);
                     let op=match v{Ssa::Add(..)=>0x03,Ssa::Sub(..)=>0x2b,Ssa::And(..)=>0x23,Ssa::Or(..)=>0x0b,Ssa::Xor(..)=>0x33,Ssa::Mul(..)=>0xaf,_=>unreachable!()};
                     let mul=matches!(v,Ssa::Mul(..));
                     match loc[b]{
