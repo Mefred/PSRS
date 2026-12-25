@@ -184,7 +184,33 @@ pub fn compile(baseline:Vec<Op>,budget:usize)->Vec<u8>{
     let mut p=synth(baseline,u32::MAX,budget).best;
     if let Some(q)=derive(&d){if cost(&q)<cost(&p){p=q;}}
     let mut bytes=vec![0x89,0xf8];
-    for op in p {bytes.extend(op.bytes());}
+    for &op in &p {bytes.extend(op.bytes());}
+    // SysV input EDI is caller-saved: operate in place and move
+    // the result only when necessary. Byte-immediate AL operations
+    // preserve upper bits and can replace full-width masks.
+    let mut short=vec![0x89,0xf8];
+    for &op in &p {
+        match op {
+            Op::And(m) if m&0xffffff00==0xffffff00=>short.extend([0x24,m as u8]),
+            Op::Or(m) if m<=255=>short.extend([0x0c,m as u8]),
+            Op::Xor(m) if m<=255=>short.extend([0x34,m as u8]),
+            Op::And(255)=>short.extend([0x0f,0xb6,0xc0]),
+            Op::And(65535)=>short.extend([0x0f,0xb7,0xc0]),
+            _=>short.extend(op.bytes()),
+        }
+    }
+    if short.len()<bytes.len(){bytes=short;}
+    // Push/pop is a two-byte register transfer, but the default
+    // policy avoids stack traffic. Instead use MOVZX directly from
+    // the incoming argument for low-byte/word extraction.
+    if let Some(Op::And(m))=p.first().copied(){
+        if m==255||m==65535 {
+            let mut q=vec![0x0f,if m==255{0xb6}else{0xb7},0xc7];
+            if m==255 {q.insert(0,0x40);}
+            for &op in &p[1..]{q.extend(op.bytes());}
+            if q.len()<bytes.len(){bytes=q;}
+        }
+    }
     bytes.push(0xc3);bytes
 }
 #[cfg(test)]
