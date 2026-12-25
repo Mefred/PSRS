@@ -389,3 +389,26 @@ fn native_wide_two_inputs(){
     }
  }
 }
+
+#[test]
+fn native_wide_bits(){
+ let mut seed=0xabcdef0123456789u64;
+ let mut next=||{seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);seed};
+ for rotation in 0..64{
+    for keep in [0,1,0xff,0xffffffff,0x80000000,0xffffffff80000000,u64::MAX,0xaaaaaaaaaaaaaaaa,next()]{
+        for flip in [0,1,0xffffffff,u64::MAX,next()]{
+            let code=psrs::wide::compile_bits(rotation,keep,flip);
+            unsafe{
+                let mem=mmap(std::ptr::null_mut(),4096,3,0x22,-1,0);assert_ne!(mem as isize,-1);
+                std::ptr::copy_nonoverlapping(code.as_ptr(),mem.cast::<u8>(),code.len());
+                assert_eq!(mprotect(mem,4096,5),0);
+                let f:extern "C" fn(u64)->u64=std::mem::transmute(mem);
+                for x in [0,1,u64::MAX,1<<63,next(),next(),next(),next()]{
+                    assert_eq!(f(x),(x.rotate_left(rotation)&keep)^flip);
+                }
+                assert_eq!(munmap(mem,4096),0);
+            }
+        }
+    }
+ }
+}
