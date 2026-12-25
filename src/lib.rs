@@ -536,6 +536,14 @@ pub mod wide {
         let mut loc=Vec::with_capacity(n);let mut owners=[None;8];let mut slots:Vec<usize>=Vec::new();
         for i in 0..n{
             for owner in &mut owners{if owner.is_some_and(|j:usize|last[j]<i){*owner=None;}}
+            // Reuse a dying left operand in place. The right operand
+            // remains readable, including when both operands alias.
+            if let Some((left,_))=program[i].operands(){
+                if last[left]==i{if let Location::Reg(r)=loc[left]{
+                    let k=regs.iter().position(|&v|v==r).unwrap();
+                    if owners[k]==Some(left){owners[k]=Some(i);loc.push(Location::Reg(r));continue}
+                }}
+            }
             if let Some(r)=owners.iter().enumerate().position(|(r,o)|o.is_none()&&(r<2||arg_last[r-2].is_none_or(|j|j<=i))){owners[r]=Some(i);loc.push(Location::Reg(regs[r]));}
             else{
                 let slot=if let Some(k)=slots.iter().position(|&j|last[j]<i){slots[k]=i;k}else{slots.push(i);slots.len()-1};
