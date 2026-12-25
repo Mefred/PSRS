@@ -8,8 +8,8 @@ pub enum Inst {
     Store {src:usize,base:usize,offset:i32},
     Fence,
 }
-/// Preserve all registers and flags at each opaque memory boundary.
-/// Memory operations retain their original order and multiplicity.
+/// Preserve the prefix through the final opaque effect, then optimize
+/// the low-32-bit suffix. Live-out registers describe low 32 bits only.
 pub fn optimize(p:&[Inst],contract:RegionContract,budget:usize)->Result<(Vec<Inst>,usize),RegionError>{
     // Register algebra models low 32 bits, but addresses consume full
     // 64-bit registers. Preserve the prefix through the last memory effect
@@ -21,23 +21,10 @@ pub fn optimize(p:&[Inst],contract:RegionContract,budget:usize)->Result<(Vec<Ins
         Inst::Store{src,base,..} if src>=N||base>=N=>return Err(RegionError::InvalidRegister),
         _=>{}
     }}
-    let mut out=p[..prefix].to_vec();let mut pending=Vec::new();let mut work=0;
-    for &i in &p[prefix..]{
-        match i{
-            Inst::Pure(o)=>{o.validate()?;pending.push(o);}
-            _=>{
-                match i{
-                    Inst::Load{dst,base,..} if dst>=N||base>=N=>return Err(RegionError::InvalidRegister),
-                    Inst::Store{src,base,..} if src>=N||base>=N=>return Err(RegionError::InvalidRegister),
-                    _=>{}
-                }
-                let(q,w)=register::optimize_region(&pending,RegionContract{live_out:[true;N],flags_live:true},budget-work)?;
-                out.extend(q.into_iter().map(Inst::Pure));work+=w;pending.clear();out.push(i);
-            }
-        }
-    }
-    let(q,w)=register::optimize_region(&pending,contract,budget-work)?;
-    out.extend(q.into_iter().map(Inst::Pure));work+=w;
+    let mut out=p[..prefix].to_vec();
+    let pending:Vec<_>=p[prefix..].iter().map(|i|match *i{Inst::Pure(o)=>o,_=>unreachable!()}).collect();
+    let(q,work)=register::optimize_region(&pending,contract,budget)?;
+    out.extend(q.into_iter().map(Inst::Pure));
     Ok((out,work))
 }
 #[cfg(test)]
@@ -395,4 +382,15 @@ fn preserves_address_zero_extension(){
  let c=RegionContract{live_out:[true,false,false,false,false],flags_live:false};
  let(q,_)=optimize(&p,c,100).unwrap();
  assert!(matches!(q[0],Inst::Pure(Op::Mov(4,4))));
+}
+
+#[test]
+fn preserves_cross_block_address_zero_extension(){
+ let p=[
+    Block{instructions:vec![Inst::Pure(Op::Mov(4,4))],terminator:Terminator::Jump(1)},
+    Block{instructions:vec![Inst::Load{dst:0,base:4,offset:0}],terminator:Terminator::Return}
+ ];
+ let c=RegionContract{live_out:[true,false,false,false,false],flags_live:false};
+ let(q,_)=optimize_function(&p,c,100).unwrap();
+ assert!(matches!(q[0].instructions[0],Inst::Pure(Op::Mov(4,4))));
 }
