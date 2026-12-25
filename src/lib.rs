@@ -440,6 +440,40 @@ pub mod wide {
             let (bytes,transitions)=compile2(target,budget);
             return Ok(Compilation{bytes,baseline_bytes,transitions})
         }
+        let mut best=direct6(f);let baseline_bytes=best.len()+1;
+        let mut work=0;
+        fn search(f:[u64;7],tail:&[u8],depth:u8,budget:usize,work:&mut usize,best:&mut Vec<u8>){
+            if depth==0||*work>=budget||tail.len()+2>=best.len(){return}
+            let baseline=direct6(f).len();
+            let mut ops=Vec::new();
+            let common=f.iter().fold(0,|a,&b|a|b);
+            for k in (1..=common.trailing_zeros().min(63)).rev(){ops.push(Op::Shift(k as u8));}
+            for k in [3,5,7,9,11,13,17,23,31,63,127,-3,-5,-7]{ops.push(Op::Mul(k));}
+            ops.extend([Op::Neg,Op::Not]);
+            if let Ok(k)=i32::try_from(f[6] as i64){if k!=0{ops.push(Op::Add(k));}}
+            for o in ops{
+                if *work>=budget{return}
+                *work+=1;
+                let step=o.affine();let mut g=[0u64;7];let mut valid=true;
+                for i in 0..7{
+                    let target=if i==6{f[i].wrapping_sub(step.b)}else{f[i]};
+                    match preimage(64,step.a,target){Some(r)=>g[i]=r.base,None=>{valid=false;break}}
+                }
+                if !valid||g==f{continue}
+                for i in 0..7{assert_eq!(g[i].wrapping_mul(step.a).wrapping_add(if i==6{step.b}else{0}),f[i]);}
+                let mut suffix=o.bytes();suffix.extend(tail);
+                if suffix.len()+2>=best.len(){continue}
+                let mut p=direct6(g);let cost=p.len();p.extend(&suffix);
+                if p.len()<best.len(){*best=p;}
+                if cost<baseline{search(g,&suffix,depth-1,budget,work,best);}
+            }
+        }
+        search(f,&[],3,budget,&mut work,&mut best);
+        best.push(0xc3);
+        Ok(Compilation{bytes:best,baseline_bytes,transitions:work})
+    }
+    fn direct6(f:[u64;7])->Vec<u8>{
+        if f[2..6].iter().all(|&k|k==0){return direct2(Affine2{x:f[0],y:f[1],c:f[6]})}
         let mut p=constant(f[6]);
         for (i,&k) in f[..6].iter().enumerate(){
             if k==0{continue}
@@ -457,8 +491,15 @@ pub mod wide {
             }
             p.extend([0x4c,0x01,0xd0]);
         }
-        p.push(0xc3);let baseline_bytes=p.len();
-        Ok(Compilation{bytes:p,baseline_bytes,transitions:0})
+        p
+    }
+    #[test]
+    fn six_input_factoring(){
+        use Value::*;
+        let p=[Arg(0),Arg(2),Add(0,1),Arg(5),Add(2,3),Scale(4,1<<40)];
+        let b=compile_program(&p,0).unwrap();
+        let o=compile_program(&p,100).unwrap();
+        assert!(o.bytes.len()<b.bytes.len());assert!(o.transitions<=100);
     }
     #[test]
     fn program_normalization(){
