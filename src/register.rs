@@ -268,9 +268,9 @@ pub fn optimize_region(p:&[Op],c:RegionContract,budget:usize)->Result<(Vec<Op>,u
     // all downstream observations before accepting the replacement.
     let mut work=0;
     let mut i=kept.len();
+    let mut downstream=exit;
     while i>=2 && work<budget{
         let end=i;
-        let downstream=kept[end..].iter().rev().fold(exit,|ds,&o|ds.map(|d|d.before(o)));
         let a=kept[end-2];let b=kept[end-1];
         let target=downstream.map(|d|d.before(b).before(a));
         let cost=a.bytes().len()+b.bytes().len();
@@ -284,8 +284,8 @@ pub fn optimize_region(p:&[Op],c:RegionContract,budget:usize)->Result<(Vec<Op>,u
                 }
             }
         }}
-        if let Some(o)=candidate{kept.splice(end-2..end,[o]);}
-        i-=1;
+        if let Some(o)=candidate{kept.splice(end-2..end,[o]);i-=1;}
+        else{downstream=downstream.map(|d|d.before(b));i-=1;}
     }
     assert_eq!(kept.iter().rev().fold(exit,|ds,&o|ds.map(|d|d.before(o))),demand);
     Ok((kept,work))
