@@ -119,6 +119,22 @@ pub fn synth(f:Affine2,budget:usize)->(Vec<u8>,usize){
             p.push(0xc3);best=p;
         }
     }
+    // Signed integer common factors also cover negative modular coefficients.
+    let magnitude=|v:u32|(v as i32).unsigned_abs();
+    let signed_common=gcd(gcd(magnitude(f.x),magnitude(f.y)),magnitude(f.c));
+    if signed_common>1{
+        for k in 2..=127i32 {
+            if signed_common%(k as u32)!=0{continue}
+            for factor in [k,-k]{
+                let divide=|v:u32| ((v as i32 as i64)/(factor as i64)) as u32;
+                let g=Affine2{x:divide(f.x),y:divide(f.y),c:divide(f.c)};
+                if compile_len(g)+3<best.len(){
+                    let mut p=compile(g);p.pop();
+                    p.extend([0x6b,0xc0,factor as u8,0xc3]);best=p;
+                }
+            }
+        }
+    }
     if budget==0{return (best,0)}
     let steps:Vec<_>=OPS.iter().map(|&o|{
         let a=o.affine();
@@ -202,4 +218,10 @@ fn constructive_signed_shift(){
  let f=Affine2{x:0xffffff00,y:0xfffffe00,c:0xffffff00};
  let (p,w)=synth(f,0);
  assert_eq!(w,0);assert!(p.len()<compile(f).len());
+}
+
+#[test]
+fn constructive_negative_factor(){
+ let f=Affine2{x:(-381i32) as u32,y:(-762i32) as u32,c:(-381i32) as u32};
+ let (p,w)=synth(f,0);assert_eq!(w,0);assert!(p.len()<compile(f).len());
 }
