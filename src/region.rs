@@ -129,3 +129,46 @@ fn cfg_eliminates_cross_block_dead_values(){
  let(q,_)=optimize_cfg(&p,RegionContract{live_out:[true,false,false,false,false],flags_live:false},100).unwrap();
  assert_eq!(q[0].instructions.len(),1);
 }
+
+/// Remove unreachable blocks from a graph whose entry is block zero.
+/// Returns a compact graph with every surviving edge remapped.
+pub fn compact_cfg(blocks:&[Block])->Result<Vec<Block>,CfgError>{
+    for b in blocks{match b.terminator{
+        Terminator::Jump(t) if t>=blocks.len()=>return Err(CfgError::InvalidTarget),
+        Terminator::Branch{yes,no} if yes>=blocks.len()||no>=blocks.len()=>return Err(CfgError::InvalidTarget),
+        _=>{}
+    }}
+    if blocks.is_empty(){return Ok(Vec::new())}
+    let mut reachable=vec![false;blocks.len()];let mut stack=vec![0];
+    while let Some(i)=stack.pop(){
+        if reachable[i]{continue}reachable[i]=true;
+        match blocks[i].terminator{
+            Terminator::Return=>{},
+            Terminator::Jump(t)=>stack.push(t),
+            Terminator::Branch{yes,no}=>{stack.push(yes);stack.push(no);}
+        }
+    }
+    let mut map=vec![0;blocks.len()];let mut result=Vec::new();
+    for (i,b) in blocks.iter().enumerate(){if reachable[i]{map[i]=result.len();result.push(b.clone());}}
+    for b in &mut result{
+        b.terminator=match b.terminator{
+            Terminator::Return=>Terminator::Return,
+            Terminator::Jump(t)=>Terminator::Jump(map[t]),
+            Terminator::Branch{yes,no} if yes==no=>Terminator::Jump(map[yes]),
+            Terminator::Branch{yes,no}=>Terminator::Branch{yes:map[yes],no:map[no]},
+        };
+    }
+    Ok(result)
+}
+#[test]
+fn compact_remaps_loop_and_dead_blocks(){
+ let p=[
+    Block{instructions:vec![],terminator:Terminator::Jump(2)},
+    Block{instructions:vec![],terminator:Terminator::Return},
+    Block{instructions:vec![],terminator:Terminator::Branch{yes:2,no:3}},
+    Block{instructions:vec![],terminator:Terminator::Return}
+ ];
+ let q=compact_cfg(&p).unwrap();assert_eq!(q.len(),3);
+ assert_eq!(q[0].terminator,Terminator::Jump(1));
+ assert_eq!(q[1].terminator,Terminator::Branch{yes:1,no:2});
+}
