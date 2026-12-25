@@ -575,3 +575,25 @@ fn native_ssa_immediates(){
   }
  }
 }
+
+#[test]
+fn native_nonlinear_affine_regions(){
+ use psrs::wide::{Ssa::*,optimize_ssa};
+ let mut seed=123456789u64;
+ for _ in 0..256{
+  let mut next=||{seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);seed};
+  let a=next();let b=next();let c=next();let d=next();
+  let p=[Arg(0),Arg(1),Mul(0,1),Const(a),Mul(2,3),Const(b),Add(4,5),Const(c),Mul(6,7),Const(d),Sub(9,8),Xor(10,2)];
+  let o=optimize_ssa(&p,100).unwrap();assert!(o.bytes.len()<=o.baseline_bytes);
+  unsafe{
+   let mem=mmap(std::ptr::null_mut(),4096,3,0x22,-1,0);assert_ne!(mem as isize,-1);
+   std::ptr::copy_nonoverlapping(o.bytes.as_ptr(),mem.cast::<u8>(),o.bytes.len());assert_eq!(mprotect(mem,4096,5),0);
+   let f:extern "C" fn(u64,u64)->u64=std::mem::transmute(mem);
+   for _ in 0..64{
+    let x=next();let y=next();let t=x.wrapping_mul(y);
+    assert_eq!(f(x,y),d.wrapping_sub(t.wrapping_mul(a).wrapping_add(b).wrapping_mul(c))^t);
+   }
+   assert_eq!(munmap(mem,4096),0);
+  }
+ }
+}
