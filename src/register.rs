@@ -131,6 +131,28 @@ pub fn synth(p:&[Op],budget:usize)->(Vec<Op>,usize){
         if seen.get(&d).is_some_and(|&old|old<=used){return}
         if seen.len()<4096 {seen.insert(d,used);}
         if used+2>=*cost{return}
+        // Solve immediate operands from the current residual, not just the root.
+        for dreg in 0..N {
+            if d.coeff[dreg]==0 {continue}
+            if *work>=budget{return}
+            *work+=1;
+            if let Some(k)=crate::preimage(32,d.coeff[dreg] as u64,target.coeff[dreg] as u64){
+                let op=Op::Mul(dreg,k.base as u32);
+                let n=op.bytes().len();
+                if used+n<*cost && d.before(op)==target {
+                    *cost=used+n;*best=std::iter::once(op).chain(path.iter().rev().copied()).collect();
+                }
+            }
+            if *work>=budget{return}
+            *work+=1;
+            if let Some(k)=crate::preimage(32,d.coeff[dreg] as u64,target.constant.wrapping_sub(d.constant) as u64){
+                let op=Op::Imm(dreg,k.base as u32);
+                let n=op.bytes().len();
+                if used+n<*cost && d.before(op)==target {
+                    *cost=used+n;*best=std::iter::once(op).chain(path.iter().rev().copied()).collect();
+                }
+            }
+        }
         for &(o,n) in g {
             if used+n>=*cost {continue}
             if *work>=budget{return}
@@ -164,4 +186,10 @@ mod derived_tests {
         assert!(w<=100);
         assert_eq!(q.iter().flat_map(|o|o.bytes()).collect::<Vec<_>>(),vec![0x8d,0x44,0xb7,42]);
     }
+}
+
+#[cfg(test)]
+mod dynamic_operand_tests {
+ use super::*;
+ #[test]fn derive_product(){let p=[Op::Mul(0,7),Op::Mul(0,11)];let(q,w)=synth(&p,100);assert!(w<=100);assert_eq!(q.iter().flat_map(|o|o.bytes()).collect::<Vec<_>>(),vec![0x6b,0xc0,77]);}
 }
