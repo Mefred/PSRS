@@ -72,3 +72,37 @@ fn native_abi_functions() {
         }
     }
 }
+
+#[test]
+fn native_routing_functions(){
+    use psrs::routing::{self,Op};
+    fn reference(p:&[Op],mut x:u32)->u32{
+        for &o in p {x=match o {
+            Op::Not=>!x,Op::Shl(n)=>x.wrapping_shl(n as u32),
+            Op::Shr(n)=>x.wrapping_shr(n as u32),
+            Op::Rol(n)=>x.rotate_left(n as u32),Op::Ror(n)=>x.rotate_right(n as u32),
+            Op::And(m)=>x&m,Op::Or(m)=>x|m,Op::Xor(m)=>x^m,
+        }}x
+    }
+    for n in 0..32u8 {for m in [0,1,127,128,0x12345678,0x80000000,u32::MAX] {
+        for p in [vec![Op::Rol(n),Op::And(m),Op::Xor(!m)],
+                  vec![Op::Shr(n),Op::Or(m),Op::Not],
+                  vec![Op::Shl(n),Op::Xor(m),Op::Ror(3)]] {
+            let code=routing::compile(p.clone(),1000);
+            unsafe {
+                let mem=mmap(std::ptr::null_mut(),4096,3,0x22,-1,0);
+                assert_ne!(mem as isize,-1);
+                std::ptr::copy_nonoverlapping(code.as_ptr(),mem.cast::<u8>(),code.len());
+                assert_eq!(mprotect(mem,4096,5),0);
+                let f:extern "C" fn(u32)->u32=std::mem::transmute(mem);
+                for x in [0,u32::MAX,0xaaaaaaaa,0x55555555] {
+                    assert_eq!(f(x),reference(&p,x));
+                }
+                for i in 0..32 {for x in [1u32<<i,!(1u32<<i)] {
+                    assert_eq!(f(x),reference(&p,x));
+                }}
+                assert_eq!(munmap(mem,4096),0);
+            }
+        }
+    }}
+}
