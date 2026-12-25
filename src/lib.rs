@@ -380,7 +380,31 @@ pub mod wide {
             return Some((p,w+v))
         }
         p.pop();p.extend([0x48,0x89,0xc7]);p.extend(q);
-        Some((p,w+v))
+        // Bridge carry-free affine maps into the routing domain.
+        // For a power-of-two coefficient and an offset below that
+        // power, addition cannot carry into any input-dependent bit.
+        let bridge=if f.a==0{
+            Some(std::array::from_fn(|i|if (f.b>>i)&1==0{Bit::Zero}else{Bit::One}))
+        }else if f.a.is_power_of_two()&&f.b<f.a{
+            let k=f.a.trailing_zeros() as usize;
+            Some(std::array::from_fn(|i|if i>=k{Bit::Input((i-k) as u8,false)}else if (f.b>>i)&1==0{Bit::Zero}else{Bit::One}))
+        }else if f.a==u64::MAX&&f.b==u64::MAX{
+            Some(std::array::from_fn(|i|Bit::Input(i as u8,true)))
+        }else{None};
+        let mut work=w+v;
+        if let Some(inner)=bridge{
+            let composed=compose_routing(d,&inner)?;
+            let (candidate,used)=synth_routing(&composed,budget-work)?;
+            work+=used;
+            if candidate.len()<p.len(){p=candidate;}
+        }
+        Some((p,work))
+    }
+    #[test]
+    fn wide_mixed_bridge(){
+        let d=std::array::from_fn(|i|Bit::Input(i as u8,true));
+        let (p,w)=compile_mixed(Affine{a:u64::MAX,b:u64::MAX},&d,0).unwrap();
+        assert_eq!(p,vec![0x48,0x89,0xf8,0xc3]);assert_eq!(w,0);
     }
     /// A typed compiler-facing expression for the supported full-width
     /// semantic domains. All operations wrap modulo 2^64.
