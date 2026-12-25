@@ -11,11 +11,14 @@ fn main(){
             ("multi-wide",Affine2{x:a,y:b,c:a^b}),
             ("multi-scaled",Affine2{x:k,y:1<<(b%4),c:b%255}),
             ("multi-factored",Affine2{x:k*3,y:l*3,c:(b%127)*3}),
+            ("multi-signed",Affine2{x:k.wrapping_mul(0u32.wrapping_sub(l)),y:l.wrapping_mul(l),c:0u32.wrapping_sub(l*17)}),
+            ("multi-modular",Affine2{x: k|1,y:(k|1).wrapping_mul(b),c:(k|1).wrapping_mul(a)}),
+            ("multi-mixed",Affine2{x:a%257,y:0u32.wrapping_sub(b%257),c:a^b}),
         ].into_iter().enumerate(){
             let start=std::time::Instant::now();
             let (code,work)=synth(f,1000);
             elapsed+=start.elapsed().as_nanos();
-            println!("{},{family},{},{},{},{},{},{}",i*3+j,f.x,f.y,f.c,code.len(),compile(f).len(),work);
+            println!("{},{family},{},{},{},{},{},{}",i*6+j,f.x,f.y,f.c,code.len(),compile(f).len(),work);
         }
     }
     eprintln!("PSRS multi-input synthesis and emission ns={elapsed}");
