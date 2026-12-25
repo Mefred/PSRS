@@ -544,10 +544,10 @@ pub mod wide {
         }
         let frame=(slots.len()*8) as u32;
         let mut p=Vec::new();
-        if frame!=0{p.extend([0x48,0x81,0xec]);p.extend(frame.to_le_bytes());}
+        if frame!=0{if frame<=127{p.extend([0x48,0x83,0xec,frame as u8]);}else{p.extend([0x48,0x81,0xec]);p.extend(frame.to_le_bytes());}}
         fn mov(p:&mut Vec<u8>,dst:u8,src:u8){if dst!=src{p.extend([0x48|((src>>3)<<2)|(dst>>3),0x89,0xc0|((src&7)<<3)|(dst&7)]);}}
-        fn load(p:&mut Vec<u8>,dst:u8,l:Location){match l{Location::Reg(r)=>mov(p,dst,r),Location::Stack(d)=>{p.extend([0x48|((dst>>3)<<2),0x8b,0x84|((dst&7)<<3),0x24]);p.extend(d.to_le_bytes());}}}
-        fn save(p:&mut Vec<u8>,l:Location,src:u8){match l{Location::Reg(r)=>mov(p,r,src),Location::Stack(d)=>{p.extend([0x48|((src>>3)<<2),0x89,0x84|((src&7)<<3),0x24]);p.extend(d.to_le_bytes());}}}
+        fn load(p:&mut Vec<u8>,dst:u8,l:Location){match l{Location::Reg(r)=>mov(p,dst,r),Location::Stack(d)=>{p.extend([0x48|((dst>>3)<<2),0x8b,(if d==0{0x04}else if d<=127{0x44}else{0x84})|((dst&7)<<3),0x24]);if d!=0{if d<=127{p.push(d as u8)}else{p.extend(d.to_le_bytes())}}}}}
+        fn save(p:&mut Vec<u8>,l:Location,src:u8){match l{Location::Reg(r)=>mov(p,r,src),Location::Stack(d)=>{p.extend([0x48|((src>>3)<<2),0x89,(if d==0{0x04}else if d<=127{0x44}else{0x84})|((src&7)<<3),0x24]);if d!=0{if d<=127{p.push(d as u8)}else{p.extend(d.to_le_bytes())}}}}}
         for (i,&v) in program.iter().enumerate(){
             match v{
                 Ssa::Arg(a)=>mov(&mut p,11,[7,6,2,1,8,9][a as usize]),
@@ -565,7 +565,7 @@ pub mod wide {
             save(&mut p,loc[i],11);
         }
         load(&mut p,0,loc[n-1]);
-        if frame!=0{p.extend([0x48,0x81,0xc4]);p.extend(frame.to_le_bytes());}
+        if frame!=0{if frame<=127{p.extend([0x48,0x83,0xc4,frame as u8]);}else{p.extend([0x48,0x81,0xc4]);p.extend(frame.to_le_bytes());}}
         p.push(0xc3);Ok(p)
     }
     /// Canonicalize pure integer SSA before liveness analysis. Aliases
@@ -603,6 +603,16 @@ pub mod wide {
         let result=*map.last().unwrap();
         if result+1!=out.len(){let z=out.len();out.push(Ssa::Const(0));out.push(Ssa::Add(result,z));}
         out
+    }
+    #[test]
+    fn ssa_canonicalization(){
+        use Ssa::*;
+        let p=[Arg(0),Arg(1),Mul(0,1),Mul(1,0),Sub(2,3),Add(0,4)];
+        let o=optimize_ssa(&p,100).unwrap();
+        assert!(o.bytes.len()<=4);
+        let p=[Arg(0),Const(0),And(0,1),Const(7),Add(2,3)];
+        let o=optimize_ssa(&p,100).unwrap();
+        assert!(o.bytes.len()<=6);
     }
     /// Optimize general SSA through dead-value elimination and affine
     /// recognition. Unsupported nonlinear expressions retain native SSA lowering.
