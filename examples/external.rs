@@ -1,4 +1,4 @@
-use psrs::{Affine,synthesis::*};
+use psrs::{Affine,abi};
 fn main(){
     let mut seed=123456789u64;
     println!("id,family,a,b,psrs_bytes");
@@ -7,10 +7,8 @@ fn main(){
         let a=seed>>32;let b=seed&0xffffffff;
         let k=a%255+1;let c=b%255;
         for (j,(family,a,b)) in [("wide",a,b),("factored",k,k*c),("shifted",k<<1,0)].into_iter().enumerate(){
-            let s=synth_dynamic(32,Affine{a,b},1000);
-            // SysV argument in EDI, result in EAX. Include mov eax,edi
-            // and ret, even when a more specialized entry could be smaller.
-            println!("{},{family},{a},{b},{}",i*3+j,cost(&s.best)+3);
+            let code=abi::compile(Affine{a,b},1000);
+            println!("{},{family},{a},{b},{}",i*3+j,code.len());
         }
     }
 }
