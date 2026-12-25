@@ -1,4 +1,37 @@
-use crate::{Affine, preimage};
+use crate::Affine;
+#[derive(Clone, Copy)]
+struct ResidualStep { shift:u32, inverse:u64, offset:u64 }
+const fn odd_inverse(odd:u64)->u64 {
+    let mut inv=1u64;
+    let mut i=0;
+    while i<6 { inv=inv.wrapping_mul(2u64.wrapping_sub(odd.wrapping_mul(inv))); i+=1; }
+    inv
+}
+impl ResidualStep {
+    const fn new(f:Affine)->Self {
+        let shift=f.a.trailing_zeros();
+        let inverse=if shift==64 {0} else {odd_inverse(f.a>>shift)};
+        Self{shift,inverse,offset:f.b}
+    }
+    fn apply(self,w:u32,target:Affine)->Option<(u32,Affine)> {
+        let t=self.shift.min(w);
+        let low=(1u64<<t)-1;
+        let b=target.b.wrapping_sub(self.offset) & ((1u64<<w)-1);
+        if (target.a|b)&low!=0 {return None}
+        let n=w-t;
+        let mask=(1u64<<n)-1;
+        Some((n,Affine{a:(target.a>>t).wrapping_mul(self.inverse)&mask,
+            b:(b>>t).wrapping_mul(self.inverse)&mask}))
+    }
+}
+const fn steps()->[ResidualStep;11] {
+    let mut out=[ResidualStep::new(Affine{a:0,b:0});11];
+    let mut i=0;
+    while i<11 {out[i]=ResidualStep::new(OPS[i].affine()); i+=1;}
+    out
+}
+const STEPS:[ResidualStep;11]=steps();
+
 type Entry = ((u32,u64,u64),usize);
 const MEMO_SLOTS: usize = 128;
 fn slot(k:(u32,u64,u64))->usize {
@@ -12,7 +45,7 @@ fn slot(k:(u32,u64,u64))->usize {
 #[derive(Clone, Copy, Debug)]
 pub enum Op { Add(i8), Mul(i8), Shift(u8), Neg, Zero }
 impl Op {
-    pub fn affine(self) -> Affine {
+    pub const fn affine(self) -> Affine {
         match self {
             Self::Add(d) => Affine { a:1,b:d as i64 as u64 },
             Self::Mul(s) => Affine { a:s as i64 as u64,b:0 },
@@ -56,20 +89,15 @@ impl Search {
         if self.memo && self.seen[slot(key)].is_some_and(|(k,old)|k==key && old<=used) { self.dominated+=1; return; }
         // Only record a state after complete exploration. Incomplete states
         // must never be used as proofs of infeasibility.
-        for &op in OPS {
+        for (i,&op) in OPS.iter().enumerate() {
             let c=op.len();
             if used+c>=self.best_cost { continue; }
             if self.left==0 { self.incomplete=true; return; }
             self.left-=1;
             self.transitions+=1;
-            let f=op.affine();
-            let Some(a)=preimage(w,f.a,target.a) else {self.rejected+=1; continue};
-            let Some(b)=preimage(w,f.a,target.b.wrapping_sub(f.b)) else {self.rejected+=1; continue};
-            // Both coefficients have the same residual modulus. All high
-            // bits are free, so no preimage enumeration is needed.
-            debug_assert_eq!(a.fixed_bits,b.fixed_bits);
+            let Some((n,residual))=STEPS[i].apply(w,target) else {self.rejected+=1; continue};
             path.push(op);
-            self.visit(a.fixed_bits,Affine{a:a.base,b:b.base},used+c,path);
+            self.visit(n,residual,used+c,path);
             path.pop();
             if self.incomplete { return; }
         }
@@ -90,4 +118,21 @@ pub fn synth_with_memo(w:u32,baseline:Vec<Op>,budget:usize,memo:bool)->Search {
     s.visit(w,target,0,&mut Vec::new());
     assert_eq!(s.best.iter().fold(identity(w),|v,o|compose(o.affine(),v,w)),target);
     s
+}
+
+#[cfg(test)]
+mod residual_tests {
+    use super::*;
+    #[test]
+    fn specialized_matches_general() {
+        for w in 1..=6 {
+            for a in 0..(1u64<<w) { for b in 0..(1u64<<w) {
+                let f=Affine{a,b};
+                for (i,&op) in OPS.iter().enumerate() {
+                    let expected=f.residual(w,op.affine()).map(|(a,b)|(a.fixed_bits,Affine{a:a.base,b:b.base}));
+                    assert_eq!(STEPS[i].apply(w,f),expected);
+                }
+            }}
+        }
+    }
 }
