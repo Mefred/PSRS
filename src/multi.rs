@@ -65,9 +65,16 @@ mod tests{
 pub fn synth(f:Affine2,budget:usize)->(Vec<u8>,usize){
     use crate::synthesis::OPS;
     let mut best=compile(f);
+    let steps:Vec<_>=OPS.iter().map(|&o|{
+        let a=o.affine();
+        let k=a.a as u32;
+        let shift=k.trailing_zeros();
+        let inverse=if k==0{0}else{preimage(32,(k>>shift) as u64,1).map(|p|p.base as u32).unwrap_or(0)};
+        (o,shift,inverse,a.b as u32)
+    }).collect();
     let mut work=0;
     let mut seen=std::collections::HashMap::new();
-    fn visit(f:Affine2,w:u32,path:&mut Vec<crate::synthesis::Op>,used:usize,best:&mut Vec<u8>,work:&mut usize,budget:usize,seen:&mut std::collections::HashMap<(u32,Affine2),usize>){
+    fn visit(f:Affine2,w:u32,path:&mut Vec<crate::synthesis::Op>,used:usize,best:&mut Vec<u8>,work:&mut usize,budget:usize,steps:&[(crate::synthesis::Op,u32,u32,u32)],seen:&mut std::collections::HashMap<(u32,Affine2),usize>){
         if seen.get(&(w,f)).is_some_and(|&n|n<=used){return}
         if seen.len()<4096{seen.insert((w,f),used);}
         if used+3>=best.len(){return}
@@ -76,17 +83,23 @@ pub fn synth(f:Affine2,budget:usize)->(Vec<u8>,usize){
         p.push(0xc3);
         if p.len()<best.len(){*best=p;}
         if w==0{return}
-        for &o in OPS {
+        for &(o,shift,inverse,offset) in steps {
             let n=used+o.len();
             if n+3>=best.len(){continue}
             if *work>=budget{return}
             *work+=1;
-            let a=o.affine();
-            if let Some((nw,g))=f.residual(w,a.a as u32,a.b as u32){
-                path.push(o);visit(g,nw,path,n,best,work,budget,seen);path.pop();
+            let t=shift.min(w);
+            let low=((1u64<<t)-1) as u32;
+            let c=f.c.wrapping_sub(offset);
+            if (f.x|f.y|c)&low==0 {
+                let nw=w-t;
+                let mask=((1u64<<nw)-1) as u32;
+                let solve=|v:u32| ((v as u64>>t) as u32).wrapping_mul(inverse)&mask;
+                let g=Affine2{x:solve(f.x),y:solve(f.y),c:solve(c)};
+                path.push(o);visit(g,nw,path,n,best,work,budget,steps,seen);path.pop();
             }
         }
     }
-    visit(f,32,&mut Vec::new(),0,&mut best,&mut work,budget,&mut seen);
+    visit(f,32,&mut Vec::new(),0,&mut best,&mut work,budget,&steps,&mut seen);
     (best,work)
 }
