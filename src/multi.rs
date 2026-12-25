@@ -90,13 +90,23 @@ pub fn synth(f:Affine2,budget:usize)->(Vec<u8>,usize){
     use crate::synthesis::OPS;
     let mut best=compile(f);
     // Construct a common-factor suffix without traversing instruction sequences.
-    for k in [3u32,5,7,9,11,13,17,31,63,127] {
+    fn gcd(mut a:u32,mut b:u32)->u32{while b!=0{let r=a%b;a=b;b=r;}a}
+    let common=gcd(gcd(f.x,f.y),f.c);
+    let mut factors=vec![3u32,5,7,9,11,13,17,31,63,127];
+    if common>1{
+        if common<=127{factors.push(common);}
+        // Only divisors representable by the short positive immediate encoding.
+        for k in 2..=127 {if common%k==0{factors.push(k);}}
+    }
+    factors.sort_unstable();factors.dedup();
+    for k in factors {
         if f.x%k!=0 || f.y%k!=0 || f.c%k!=0 {continue}
         let g=Affine2{x:f.x/k,y:f.y/k,c:f.c/k};
         let mut p=compile(g);p.pop();
         p.extend([0x6b,0xc0,k as u8,0xc3]);
         if p.len()<best.len(){best=p;}
     }
+    if budget==0{return (best,0)}
     let steps:Vec<_>=OPS.iter().map(|&o|{
         let a=o.affine();
         let k=a.a as u32;
@@ -166,4 +176,10 @@ fn constructive_common_factor(){
  let (p,w)=synth(f,0);
  assert_eq!(w,0);
  assert!(p.len()<compile(f).len());
+}
+
+#[test]
+fn derived_factor_23(){
+ let f=Affine2{x:23*11,y:23*8,c:23*7};
+ let (p,w)=synth(f,0);assert_eq!(w,0);assert!(p.len()<compile(f).len());
 }
