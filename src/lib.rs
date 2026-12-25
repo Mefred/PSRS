@@ -213,4 +213,71 @@ pub mod wide {
         let (p,w)=compile(f,100);
         assert!(p.len()<compile(f,0).0.len());assert!(w<=100);
     }
+    /// Two independent full-width SysV arguments, RDI and RSI.
+    #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+    pub struct Affine2 {pub x:u64,pub y:u64,pub c:u64}
+    impl Affine2 {
+        pub fn eval(self,x:u64,y:u64)->u64{self.x.wrapping_mul(x).wrapping_add(self.y.wrapping_mul(y)).wrapping_add(self.c)}
+    }
+    fn direct2(f:Affine2)->Vec<u8>{
+        if f.y==0{return direct(Affine{a:f.x,b:f.c})}
+        // Compute x term in RAX and y term in RCX. Preserve both inputs.
+        let mut p=direct(Affine{a:f.x,b:0});
+        if f.y==1{p.extend([0x48,0x01,0xf0]);}
+        else{
+            if let Ok(k)=i32::try_from(f.y as i64){
+                if i8::try_from(k).is_ok(){p.extend([0x48,0x6b,0xce,k as u8]);}
+                else{p.extend([0x48,0x69,0xce]);p.extend(k.to_le_bytes());}
+            }else{p.extend([0x48,0xb9]);p.extend(f.y.to_le_bytes());p.extend([0x48,0x0f,0xaf,0xce]);}
+            p.extend([0x48,0x01,0xc8]);
+        }
+        if f.c!=0{
+            if let Ok(k)=i32::try_from(f.c as i64){p.extend(Op::Add(k).bytes());}
+            else{p.extend([0x48,0xb9]);p.extend(f.c.to_le_bytes());p.extend([0x48,0x01,0xc8]);}
+        }
+        if f.x==0{
+            let mut q=vec![0x48,0x89,0xf7];q.extend(direct(Affine{a:f.y,b:f.c}));
+            if q.len()<p.len(){p=q;}
+        }
+        if let Ok(d)=i32::try_from(f.c as i64){
+            for (a,b,base,index) in [(f.x,f.y,7u8,6u8),(f.y,f.x,6u8,7u8)]{
+                if a==1&&b.is_power_of_two()&&b<=8{
+                    let sib=((b.trailing_zeros() as u8)<<6)|(index<<3)|base;
+                    let mut q=vec![0x48,0x8d];
+                    if d==0{q.extend([0x04,sib]);}else if i8::try_from(d).is_ok(){q.extend([0x44,sib,d as u8]);}else{q.extend([0x84,sib]);q.extend(d.to_le_bytes());}
+                    if q.len()<p.len(){p=q;}
+                }
+            }
+        }
+        p
+    }
+    /// Exact modular residuals for two independent arguments.
+    pub fn compile2(f:Affine2,budget:usize)->(Vec<u8>,usize){
+        let mut best=direct2(f);let mut work=0;
+        let mut ops=Vec::new();
+        for k in (1..=(f.x|f.y|f.c).trailing_zeros().min(63)).rev(){ops.push(Op::Shift(k as u8));}
+        for k in [3,5,7,9,11,13,17,23,31,63,127,-3,-5,-7]{ops.push(Op::Mul(k));}
+        ops.extend([Op::Neg,Op::Not]);
+        if let Ok(k)=i32::try_from(f.c as i64){if k!=0{ops.push(Op::Add(k));}}
+        for o in ops.into_iter().take(budget){
+            work+=1;let step=o.affine();
+            let Some(x)=preimage(64,step.a,f.x) else{continue};
+            let Some(y)=preimage(64,step.a,f.y) else{continue};
+            let Some(c)=preimage(64,step.a,f.c.wrapping_sub(step.b)) else{continue};
+            let g=Affine2{x:x.base,y:y.base,c:c.base};
+            assert_eq!(g.x.wrapping_mul(step.a),f.x);
+            assert_eq!(g.y.wrapping_mul(step.a),f.y);
+            assert_eq!(g.c.wrapping_mul(step.a).wrapping_add(step.b),f.c);
+            let mut p=direct2(g);p.extend(o.bytes());
+            if p.len()<best.len(){best=p;}
+        }
+        best.push(0xc3);(best,work)
+    }
+    #[test]
+    fn wide_two_inputs(){
+        assert_eq!(compile2(Affine2{x:1,y:4,c:7},0).0,vec![0x48,0x8d,0x44,0xb7,7,0xc3]);
+        let f=Affine2{x:1<<40,y:4<<40,c:7<<40};
+        assert!(compile2(f,100).0.len()<compile2(f,0).0.len());
+    }
+
 }
