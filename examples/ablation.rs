@@ -15,7 +15,7 @@ fn main(){
     }
     println!("domain,budget,cases,bytes,median_ns");
     for budget in [0,10,100,1000] {
-        for domain in ["affine","multi","bitwise"] {
+        for domain in ["affine","multi","multi-baseline","bitwise"] {
             let mut times=Vec::new();let mut total=0;
             for _ in 0..5 {
                 let start=Instant::now();
@@ -23,8 +23,10 @@ fn main(){
                     single.iter().map(|&f|abi::compile(f,budget).len()).sum::<usize>()
                 }else if domain=="bitwise" {
                     bitwise.iter().map(|p|psrs::routing::compile(p.clone(),budget).len()).sum()
+                }else if domain=="multi-baseline"{
+                    dual.iter().map(|&f|compile(f).len()).sum()
                 }else{
-                    dual.iter().map(|&f|if budget==0{compile(f).len()}else{synth(f,budget).0.len()}).sum()
+                    dual.iter().map(|&f|synth(f,budget).0.len()).sum()
                 };
                 std::hint::black_box(total);
                 times.push(start.elapsed().as_nanos());
