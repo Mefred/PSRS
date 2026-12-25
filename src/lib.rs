@@ -554,27 +554,6 @@ pub mod wide {
             if let Some((a,b))=v.operands(){if a>=i||b>=i{return Err(ProgramError::InvalidReference)}last[a]=i;last[b]=i;}
         }
         last[n-1]=n;
-        // Reclaim argument registers after their final ABI read. R11 is scratch.
-        let regs=[0u8,10,7,6,2,1,8,9];
-        let mut arg_last=[None;6];for (i,v) in program.iter().enumerate(){if let Ssa::Arg(a)=*v{arg_last[a as usize]=Some(i);}}
-        let mut loc=Vec::with_capacity(n);let mut owners=[None;8];let mut slots:Vec<usize>=Vec::new();
-        for i in 0..n{
-            for owner in &mut owners{if owner.is_some_and(|j:usize|last[j]<i){*owner=None;}}
-            // Reuse a dying left operand in place. The right operand
-            // remains readable, including when both operands alias.
-            if let Some((left,_))=program[i].operands(){
-                if last[left]==i{if let Location::Reg(r)=loc[left]{
-                    let k=regs.iter().position(|&v|v==r).unwrap();
-                    if owners[k]==Some(left){owners[k]=Some(i);loc.push(Location::Reg(r));continue}
-                }}
-            }
-            if let Some(r)=owners.iter().enumerate().position(|(r,o)|o.is_none()&&(r<2||arg_last[r-2].is_none_or(|j|j<=i))){owners[r]=Some(i);loc.push(Location::Reg(regs[r]));}
-            else{
-                let slot=if let Some(k)=slots.iter().position(|&j|last[j]<i){slots[k]=i;k}else{slots.push(i);slots.len()-1};
-                if slot>i32::MAX as usize/8-1{return Err(ProgramError::InvalidReference)}
-                loc.push(Location::Stack((slot*8) as u32));
-            }
-        }
         let mut materialize=vec![false;n];materialize[n-1]=true;
         for &v in program{
             if let Some((a,b))=v.operands(){
@@ -582,6 +561,30 @@ pub mod wide {
                 if fits(b){materialize[a]=true;}
                 else if !matches!(v,Ssa::Sub(..))&&fits(a){materialize[b]=true;}
                 else{materialize[a]=true;materialize[b]=true;}
+            }
+        }
+
+        // Reclaim argument registers after their final ABI read. R11 is scratch.
+        let regs=[0u8,10,7,6,2,1,8,9];
+        let mut arg_last=[None;6];for (i,v) in program.iter().enumerate(){if let Ssa::Arg(a)=*v{arg_last[a as usize]=Some(i);}}
+        let mut loc=Vec::with_capacity(n);let mut owners=[None;8];let mut slots:Vec<usize>=Vec::new();
+        for i in 0..n{
+            if matches!(program[i],Ssa::Const(_))&&!materialize[i]{loc.push(Location::Reg(11));continue}
+            for owner in &mut owners{if owner.is_some_and(|j:usize|last[j]<i){*owner=None;}}
+            // Reuse a dying left operand in place. The right operand
+            // remains readable, including when both operands alias.
+            if let Some((left,_))=program[i].operands(){
+                if last[left]==i{if let Location::Reg(r)=loc[left]{
+                    if r!=11{
+                    let k=regs.iter().position(|&v|v==r).unwrap();
+                    if owners[k]==Some(left){owners[k]=Some(i);loc.push(Location::Reg(r));continue}
+                }}}
+            }
+            if let Some(r)=owners.iter().enumerate().position(|(r,o)|o.is_none()&&(r<2||arg_last[r-2].is_none_or(|j|j<=i))){owners[r]=Some(i);loc.push(Location::Reg(regs[r]));}
+            else{
+                let slot=if let Some(k)=slots.iter().position(|&j|last[j]<i){slots[k]=i;k}else{slots.push(i);slots.len()-1};
+                if slot>i32::MAX as usize/8-1{return Err(ProgramError::InvalidReference)}
+                loc.push(Location::Stack((slot*8) as u32));
             }
         }
         let frame=(slots.len()*8) as u32;
