@@ -1,6 +1,6 @@
 //! Linear observable demands over EAX, ECX, EDX, ESI and EDI.
 pub const N:usize=5;
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub struct Demand {pub coeff:[u32;N],pub constant:u32}
 #[derive(Clone,Copy,Debug)]
 pub enum Op {Mov(usize,usize),Add(usize,usize),Sub(usize,usize),Mul(usize,u32),Imm(usize,u32),Lea(usize,usize,usize,u8,u32)}
@@ -117,18 +117,21 @@ pub fn synth(p:&[Op],budget:usize)->(Vec<Op>,usize){
     grammar.extend_from_slice(p);
     let grammar:Vec<_>=grammar.into_iter().map(|o|(o,o.bytes().len())).collect();
     let mut work=0;
-    fn visit(d:Demand,target:Demand,g:&[(Op,usize)],path:&mut Vec<Op>,used:usize,best:&mut Vec<Op>,cost:&mut usize,work:&mut usize,budget:usize){
+    let mut seen=std::collections::HashMap::new();
+    fn visit(d:Demand,target:Demand,g:&[(Op,usize)],path:&mut Vec<Op>,used:usize,best:&mut Vec<Op>,cost:&mut usize,work:&mut usize,budget:usize,seen:&mut std::collections::HashMap<Demand,usize>){
         if d==target {if used<*cost {*cost=used;*best=path.iter().rev().copied().collect();}return}
+        if seen.get(&d).is_some_and(|&old|old<=used){return}
+        if seen.len()<4096 {seen.insert(d,used);}
         for &(o,n) in g {
             if used+n>=*cost {continue}
             if *work>=budget{return}
             *work+=1;
             let q=d.before(o);
             if q==d{continue}
-            path.push(o);visit(q,target,g,path,used+n,best,cost,work,budget);path.pop();
+            path.push(o);visit(q,target,g,path,used+n,best,cost,work,budget,seen);path.pop();
         }
     }
-    visit(exit,target,&grammar,&mut Vec::new(),0,&mut best,&mut best_cost,&mut work,budget);
+    visit(exit,target,&grammar,&mut Vec::new(),0,&mut best,&mut best_cost,&mut work,budget,&mut seen);
     assert_eq!(best.iter().rev().fold(exit,|d,&o|d.before(o)),target);
     (best,work)
 }
