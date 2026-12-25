@@ -89,6 +89,14 @@ fn specialized(f:Affine2,w:u32,shift:u32,inverse:u32,offset:u32)->Option<(u32,Af
 pub fn synth(f:Affine2,budget:usize)->(Vec<u8>,usize){
     use crate::synthesis::OPS;
     let mut best=compile(f);
+    // Construct a common-factor suffix without traversing instruction sequences.
+    for k in [3u32,5,7,9,11,13,17,31,63,127] {
+        if f.x%k!=0 || f.y%k!=0 || f.c%k!=0 {continue}
+        let g=Affine2{x:f.x/k,y:f.y/k,c:f.c/k};
+        let mut p=compile(g);p.pop();
+        p.extend([0x6b,0xc0,k as u8,0xc3]);
+        if p.len()<best.len(){best=p;}
+    }
     let steps:Vec<_>=OPS.iter().map(|&o|{
         let a=o.affine();
         let k=a.a as u32;
@@ -150,4 +158,12 @@ fn allocation_free_cost_matches_emission(){
    }
   }
  }
+}
+
+#[test]
+fn constructive_common_factor(){
+ let f=Affine2{x:381,y:762,c:381};
+ let (p,w)=synth(f,0);
+ assert_eq!(w,0);
+ assert!(p.len()<compile(f).len());
 }
