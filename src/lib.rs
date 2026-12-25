@@ -632,6 +632,31 @@ pub mod wide {
         let o=optimize_ssa(&p,100).unwrap();
         assert!(o.bytes.len()<=6);
     }
+    /// Recognize a complete single-input bit-routing expression.
+    /// Combining two unrelated input bits is deliberately rejected.
+    fn recognize_routing(p:&[Ssa])->Option<(u8,[Bit;64])>{
+        let mut arg=None;let mut maps:Vec<[Bit;64]>=Vec::new();
+        for &v in p{
+            let m=match v{
+                Ssa::Arg(a)=>{if arg.is_some_and(|x|x!=a){return None}arg=Some(a);std::array::from_fn(|i|Bit::Input(i as u8,false))}
+                Ssa::Const(c)=>std::array::from_fn(|i|if c>>i&1==0{Bit::Zero}else{Bit::One}),
+                Ssa::And(a,b)|Ssa::Or(a,b)|Ssa::Xor(a,b)=>{
+                    let mut m=[Bit::Zero;64];
+                    for i in 0..64{
+                        let x=maps[a][i];let y=maps[b][i];
+                        let inv=|x|match x{Bit::Zero=>Bit::One,Bit::One=>Bit::Zero,Bit::Input(j,n)=>Bit::Input(j,!n),Bit::Any=>Bit::Any};
+                        m[i]=match v{
+                            Ssa::And(..)=>if x==Bit::Zero||y==Bit::Zero{Bit::Zero}else if x==Bit::One{y}else if y==Bit::One||x==y{x}else if inv(x)==y{Bit::Zero}else{return None},
+                            Ssa::Or(..)=>if x==Bit::One||y==Bit::One{Bit::One}else if x==Bit::Zero{y}else if y==Bit::Zero||x==y{x}else if inv(x)==y{Bit::One}else{return None},
+                            _=>if x==Bit::Zero{y}else if y==Bit::Zero{x}else if x==Bit::One{inv(y)}else if y==Bit::One{inv(x)}else if x==y{Bit::Zero}else if inv(x)==y{Bit::One}else{return None},
+                        };
+                    }m
+                }
+                _=>return None,
+            };maps.push(m);
+        }
+        Some((arg.unwrap_or(0),*maps.last()?))
+    }
     /// Optimize general SSA through dead-value elimination and affine
     /// recognition. Unsupported nonlinear expressions retain native SSA lowering.
     pub fn optimize_ssa(program:&[Ssa],budget:usize)->Result<Compilation,ProgramError>{
@@ -650,6 +675,14 @@ pub mod wide {
         }
         let baseline_bytes=baseline.len();let mut bytes=compile_ssa(&compact)?;
         if baseline.len()<bytes.len(){bytes=baseline;}
+        if let Some((arg,d))=recognize_routing(&compact){
+            if arg==0{
+                if let Some((candidate,transitions))=synth_routing(&d,budget){
+                    if candidate.len()<bytes.len(){bytes=candidate;}
+                    return Ok(Compilation{bytes,baseline_bytes,transitions})
+                }
+            }
+        }
         let mut affine:Vec<Value>=Vec::new();let mut constants:Vec<Option<u64>>=Vec::new();
         for &v in &compact{
             let (op,c)=match v{
