@@ -240,6 +240,41 @@ pub fn synth_dynamic(w:u32,target:Affine,budget:usize)->Search {
             s.best=prefix.into_iter().chain(path.iter().rev().copied()).collect();
             s.best_cost=c;
         }
+        // Derive a suffix that removes the additive coefficient exactly.
+        // This is one candidate, not an enumeration of the immediate space.
+        let signed=((f.b << (64-w)) as i64 >> (64-w)) as i32;
+        if signed!=0 {
+            let op=match signed {1=>Op::Inc,-1=>Op::Dec,
+                _=>if let Ok(k)=i8::try_from(signed){Op::Add(k)}else{Op::AddWide(signed)}};
+            if used+op.len()+2<s.best_cost {
+                if s.left==0 {s.incomplete=true;return}
+                s.left-=1;s.transitions+=1;
+                let prefix=derive(w,Affine{a:f.a,b:0});
+                let c=used+op.len()+cost(&prefix);
+                if c<s.best_cost {
+                    s.best=prefix.into_iter().chain(std::iter::once(op)).chain(path.iter().rev().copied()).collect();
+                    s.best_cost=c;
+                }
+            }
+        }
+        // Derive a multiplicative suffix when the constant is divisible by
+        // the coefficient modulo the demanded width. Try the canonical
+        // preimage, and its signed representative through derive().
+        if f.a!=0 && f.a!=1 {
+            let op=derive(w,Affine{a:f.a,b:0})[0];
+            if used+op.len()+2<s.best_cost {
+                if s.left==0 {s.incomplete=true;return}
+                s.left-=1;s.transitions+=1;
+                if let Some((n,r))=ResidualStep::new(op.affine()).apply(w,f) {
+                    let prefix=if n==0 {Vec::new()}else{derive(n,r)};
+                    let c=used+op.len()+cost(&prefix);
+                    if c<s.best_cost {
+                        s.best=prefix.into_iter().chain(std::iter::once(op)).chain(path.iter().rev().copied()).collect();
+                        s.best_cost=c;
+                    }
+                }
+            }
+        }
         // Every nonidentity continuation needs at least one two-byte instruction.
         if used+2>=s.best_cost{return}
         for (i,&op) in OPS.iter().enumerate() {
@@ -265,6 +300,14 @@ mod dynamic_tests {
         let s=synth_dynamic(32,Affine{a:254,b:0},10000);
         assert!(cost(&s.best)<=5);
         assert!(s.transitions<=10000);
+    }
+    #[test]
+    fn factor_additive_constant() {
+        // 37*(x+100) uses two imm8 instructions rather than an imm32 add.
+        let f=Affine{a:37,b:3700};
+        assert_eq!(cost(&derive(32,f)),8);
+        let s=synth_dynamic(32,f,1000);
+        assert!(cost(&s.best)<=6);
     }
     #[test]
     fn bounded_dynamic_targets() {
