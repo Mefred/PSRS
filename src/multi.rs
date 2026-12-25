@@ -135,6 +135,21 @@ pub fn synth(f:Affine2,budget:usize)->(Vec<u8>,usize){
             }
         }
     }
+    // Odd multipliers are invertible modulo 2^32. Derive candidates
+    // from each coefficient's short signed representative, not a sequence search.
+    let mut modular=Vec::new();
+    for v in [f.x,f.y,f.c]{
+        let k=v as i32;
+        if k!=0 && k!=1 && k != -1 && k&1!=0 && i8::try_from(k).is_ok(){modular.push(k);}
+    }
+    modular.sort_unstable();modular.dedup();
+    for k in modular{
+        let inv=preimage(32,k as u32 as u64,1).unwrap().base as u32;
+        let g=Affine2{x:f.x.wrapping_mul(inv),y:f.y.wrapping_mul(inv),c:f.c.wrapping_mul(inv)};
+        if compile_len(g)+3<best.len(){
+            let mut p=compile(g);p.pop();p.extend([0x6b,0xc0,k as u8,0xc3]);best=p;
+        }
+    }
     if budget==0{return (best,0)}
     let steps:Vec<_>=OPS.iter().map(|&o|{
         let a=o.affine();
