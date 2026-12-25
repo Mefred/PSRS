@@ -83,3 +83,5 @@ pub mod abi;
 pub mod multi;
 
 pub mod register;
+
+pub mod region;
