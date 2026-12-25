@@ -28,6 +28,7 @@ fn add(p:&mut Vec<u8>,c:u32){
 fn term_len(k:u32)->usize{if k<=1{2}else if i8::try_from(k as i32).is_ok(){3}else{6}}
 fn add_len(c:u32)->usize{if c==0{0}else if i8::try_from(c as i32).is_ok(){3}else{5}}
 fn compile_len(f:Affine2)->usize{
+    if f.x==0 && f.y==0{return if f.c==0{3}else{6};}
     let mut n=term_len(f.x)+add_len(f.c);
     if f.y!=0{n+=2+if f.y==1{0}else{term_len(f.y)};}
     for (a,b) in [(f.x,f.y),(f.y,f.x)]{
@@ -40,6 +41,10 @@ fn compile_len(f:Affine2)->usize{
     n+1
 }
 pub fn compile(f:Affine2)->Vec<u8>{
+    if f.x==0 && f.y==0{
+        if f.c==0{return vec![0x31,0xc0,0xc3]}
+        let mut p=vec![0xb8];p.extend(f.c.to_le_bytes());p.push(0xc3);return p;
+    }
     // General fallback: EAX = x*k, ESI = y*k, then add.
     let mut best=term(7,f.x);
     if f.y!=0 {
@@ -264,4 +269,9 @@ fn constructive_negative_factor(){
 fn constructive_factor_with_remainder(){
  let f=Affine2{x:381,y:762,c:382};
  let (p,w)=synth(f,0);assert_eq!(w,0);assert!(p.len()<compile(f).len());
+}
+
+#[test]
+fn constant_direct_emission(){
+ assert_eq!(compile(Affine2{x:0,y:0,c:0x12345678}),vec![0xb8,0x78,0x56,0x34,0x12,0xc3]);
 }
