@@ -132,6 +132,34 @@ pub mod wide {
                 p.extend([0x48,0xb9]);p.extend(f.b.to_le_bytes());p.extend([0x48,0x01,0xc8]);}
         }
         if f.a==u64::MAX&&f.b==u64::MAX{p=vec![0x48,0x89,0xf8];p.extend(Op::Not.bytes());}
+        // Fuse input transfer and multiplication into a single IMUL.
+        if f.b==0&&f.a!=1{
+            if let Ok(k)=i32::try_from(f.a as i64){
+                let mut q=if i8::try_from(k).is_ok(){vec![0x48,0x6b,0xc7,k as u8]}else{let mut q=vec![0x48,0x69,0xc7];q.extend(k.to_le_bytes());q};
+                if q.len()<p.len(){std::mem::swap(&mut p,&mut q);}
+            }
+        }
+        // LEA can express x+d, (1+scale)*x+d, or scale*x+d.
+        if let Ok(d)=i32::try_from(f.b as i64){
+            let mut candidates=Vec::new();
+            if f.a==1{
+                let mut q=vec![0x48,0x8d];
+                if d==0{q.push(0x07);}else if i8::try_from(d).is_ok(){q.extend([0x47,d as u8]);}else{q.push(0x87);q.extend(d.to_le_bytes());}
+                candidates.push(q);
+            }
+            for scale in 0..4u8{
+                if f.a==1+(1u64<<scale){
+                    let mut q=vec![0x48,0x8d];
+                    let sib=(scale<<6)|0x3f;
+                    if d==0{q.extend([0x04,sib]);}else if i8::try_from(d).is_ok(){q.extend([0x44,sib,d as u8]);}else{q.extend([0x84,sib]);q.extend(d.to_le_bytes());}
+                    candidates.push(q);
+                }
+                if f.a==1u64<<scale{
+                    let mut q=vec![0x48,0x8d,0x04,(scale<<6)|0x3d];q.extend(d.to_le_bytes());candidates.push(q);
+                }
+            }
+            for q in candidates{if q.len()<p.len(){p=q;}}
+        }
         p
     }
     /// Bounded one-suffix residual search. Each attempted suffix costs one
@@ -153,6 +181,11 @@ pub mod wide {
             if p.len()<best.len(){best=p;}
         }
         best.push(0xc3);(best,work)
+    }
+    #[test]
+    fn wide_lea_and_imul(){
+        assert_eq!(compile(Affine{a:5,b:7},0).0,vec![0x48,0x8d,0x44,0xbf,7,0xc3]);
+        assert_eq!(compile(Affine{a:7,b:0},0).0,vec![0x48,0x6b,0xc7,7,0xc3]);
     }
     #[test]
     fn wide_factor(){
