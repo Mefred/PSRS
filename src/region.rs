@@ -60,11 +60,44 @@ pub fn optimize_cfg(blocks:&[Block],exit:RegionContract,budget:usize)->Result<(V
             _=>{}
         }
     }
+    // Backward may-liveness fixed point. Opaque memory effects observe
+    // every register; pure instructions expose exact register dependencies.
+    for b in blocks{for &i in &b.instructions{if let Inst::Pure(o)=i{o.validate().map_err(CfgError::Region)?;}}}
+    let mut live=vec![[false;N];blocks.len()];
+    let outgoing=|t:Terminator,live:&[[bool;N]]|match t{
+        Terminator::Return=>exit.live_out,
+        Terminator::Jump(t)=>live[t],
+        Terminator::Branch{yes,no}=>std::array::from_fn(|i|live[yes][i]||live[no][i]),
+    };
+    loop{
+        let mut changed=false;
+        for (i,b) in blocks.iter().enumerate().rev(){
+            let mut l=outgoing(b.terminator,&live);
+            for &inst in b.instructions.iter().rev(){
+                match inst{
+                    Inst::Pure(o)=>{
+                        // Flags remain conservatively live at every block boundary.
+                        if matches!(o,Op::Add(..)|Op::Sub(..)|Op::Mul(..)){l=[true;N];continue}
+                        let mut before=[false;N];
+                        for j in 0..N{if l[j]{
+                            let mut coeff=[0;N];coeff[j]=1;
+                            let d=register::Demand{coeff,constant:0}.before(o);
+                            for k in 0..N{before[k]|=d.coeff[k]!=0;}
+                        }}
+                        l=before;
+                    }
+                    _=>l=[true;N],
+                }
+            }
+            if l!=live[i]{live[i]=l;changed=true;}
+        }
+        if !changed{break}
+    }
     let mut result=Vec::with_capacity(blocks.len());let mut work=0;
     for b in blocks{
         let contract=match b.terminator{
             Terminator::Return=>exit,
-            _=>RegionContract{live_out:[true;N],flags_live:true}
+            _=>RegionContract{live_out:outgoing(b.terminator,&live),flags_live:true}
         };
         let(q,w)=optimize(&b.instructions,contract,budget-work).map_err(CfgError::Region)?;
         result.push(Block{instructions:q,terminator:b.terminator});work+=w;
@@ -85,4 +118,14 @@ fn cfg_preserves_edges_and_return_contract(){
 fn cfg_rejects_bad_edges(){
  let p=[Block{instructions:vec![],terminator:Terminator::Jump(1)}];
  assert_eq!(optimize_cfg(&p,RegionContract{live_out:[true;N],flags_live:false},0).unwrap_err(),CfgError::InvalidTarget);
+}
+
+#[test]
+fn cfg_eliminates_cross_block_dead_values(){
+ let p=[
+    Block{instructions:vec![Inst::Pure(Op::Imm(2,42)),Inst::Pure(Op::Mov(0,4))],terminator:Terminator::Jump(1)},
+    Block{instructions:vec![],terminator:Terminator::Return}
+ ];
+ let(q,_)=optimize_cfg(&p,RegionContract{live_out:[true,false,false,false,false],flags_live:false},100).unwrap();
+ assert_eq!(q[0].instructions.len(),1);
 }
