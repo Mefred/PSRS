@@ -64,10 +64,12 @@ fn slot(k:(u32,u64,u64))->usize {
 // Fixed EAX input/output, low 1..32 bits demanded, flags dead.
 // This experimental grammar is deliberately finite.
 #[derive(Clone, Copy, Debug)]
-pub enum Op { Add(i8), Mul(i8), Shift(u8), Neg, Zero, Inc, Dec, Not, Lea3, Lea5, Lea9 }
+pub enum Op { Add(i8), Mul(i8), Shift(u8), Neg, Zero, Inc, Dec, Not, Lea3, Lea5, Lea9, AddWide(i32), MulWide(i32) }
 impl Op {
     pub const fn affine(self) -> Affine {
         match self {
+            Self::AddWide(d) => Affine{a:1,b:d as i64 as u64},
+            Self::MulWide(s) => Affine{a:s as i64 as u64,b:0},
             Self::Add(d) => Affine { a:1,b:d as i64 as u64 },
             Self::Mul(s) => Affine { a:s as i64 as u64,b:0 },
             Self::Shift(s) => Affine { a:1u64<<s,b:0 },
@@ -78,9 +80,11 @@ impl Op {
             Self::Lea3 => Affine{a:3,b:0}, Self::Lea5 => Affine{a:5,b:0}, Self::Lea9 => Affine{a:9,b:0},
         }
     }
-    pub const fn len(self) -> usize { match self { Self::Shift(1)|Self::Neg|Self::Zero|Self::Inc|Self::Dec|Self::Not => 2, _ => 3 } }
+    pub const fn len(self) -> usize { match self { Self::Shift(1)|Self::Neg|Self::Zero|Self::Inc|Self::Dec|Self::Not => 2, Self::AddWide(_) => 5, Self::MulWide(_) => 6, _ => 3 } }
     pub fn bytes(self) -> Vec<u8> {
         match self {
+            Self::AddWide(d) => {let mut b=vec![0x05];b.extend(d.to_le_bytes());b},
+            Self::MulWide(d) => {let mut b=vec![0x69,0xc0];b.extend(d.to_le_bytes());b},
             Self::Add(d) => vec![0x83,0xc0,d as u8],
             Self::Mul(s) => vec![0x6b,0xc0,s as u8],
             Self::Shift(1) => vec![0xd1,0xe0],
@@ -161,5 +165,54 @@ mod residual_tests {
                 }
             }}
         }
+    }
+}
+
+/** Derive a direct affine realization without enumerating immediate operands.
+ * This is a constructive incumbent, not a proof of global optimality.
+ */
+pub fn derive(w:u32,target:Affine)->Vec<Op> {
+    assert!((1..=32).contains(&w));
+    let f=target.project(w);
+    let signed=|v:u64| ((v << (64-w)) as i64 >> (64-w)) as i32;
+    let mut p=Vec::new();
+    if f.a!=1 {
+        let k=signed(f.a);
+        p.push(if f.a==0 {Op::Zero}
+            else if k == -1 {Op::Neg}
+            else if f.a.is_power_of_two() {Op::Shift(f.a.trailing_zeros() as u8)}
+            else if let Ok(k)=i8::try_from(k){Op::Mul(k)}
+            else {Op::MulWide(k)});
+    }
+    let b=signed(f.b);
+    if b!=0 {
+        p.push(match b {1=>Op::Inc,-1=>Op::Dec,_=>if let Ok(b)=i8::try_from(b){Op::Add(b)}else{Op::AddWide(b)}});
+    }
+    // NOT is a compact special case of -x-1.
+    if f== (Affine{a:u64::MAX,b:u64::MAX}).project(w) && cost(&p)>2 {p=vec![Op::Not];}
+    assert_eq!(p.iter().fold(identity(w),|v,o|compose(o.affine(),v,w)),f);
+    p
+}
+/// Optimize a derived incumbent using the existing finite residual grammar.
+pub fn synth_affine(w:u32,target:Affine,budget:usize)->Search {
+    synth(w,derive(w,target),budget)
+}
+#[cfg(test)]
+mod derived_tests {
+    use super::*;
+    #[test]
+    fn all_small_affine_targets() {
+        for w in 1..=8 {for a in 0..(1u64<<w) {for b in 0..(1u64<<w) {
+            let p=derive(w,Affine{a,b});
+            assert!(cost(&p)<=11);
+            assert!(p.iter().all(|o|o.len()==o.bytes().len()));
+        }}}
+    }
+    #[test]
+    fn wide_immediates() {
+        let p=derive(32,Affine{a:0x12345678,b:0xabcdef01});
+        assert_eq!(cost(&p),11);
+        assert_eq!(p[0].bytes(),vec![0x69,0xc0,0x78,0x56,0x34,0x12]);
+        assert_eq!(p[1].bytes(),vec![0x05,1,0xef,0xcd,0xab]);
     }
 }
