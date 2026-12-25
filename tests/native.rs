@@ -289,3 +289,50 @@ fn native_cfg_countdown(){
     assert_eq!(munmap(mem,4096),0);
  }
 }
+
+#[test]
+fn native_ordinary_memory_randomized(){
+ use psrs::region::{self,Block,Inst,Terminator,OrdinaryMemory};
+ use psrs::register::{Op,RegionContract};
+ let mut seed=123456789u32;
+ for _ in 0..256{
+    let mut next=||{seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);seed};
+    let mut p=vec![Inst::Pure(Op::Mov(0,3)),Inst::Pure(Op::Imm(1,0)),Inst::Pure(Op::Imm(2,0))];
+    for _ in 0..32{
+        let r=(next()%4) as usize;let offset=(next()%25) as i32;
+        p.push(match (next()>>16)%5{
+            0=>Inst::Store{src:r,base:4,offset},
+            1=>Inst::Load{dst:r,base:4,offset},
+            2=>Inst::Pure(Op::Imm(r,next())),
+            3=>Inst::Pure(Op::Add(r,(next()%4) as usize)),
+            _=>Inst::Fence,
+        });
+    }
+    let blocks=[Block{instructions:p.clone(),terminator:Terminator::Return}];
+    let c=RegionContract{live_out:[true,false,false,false,false],flags_live:false};
+    let compiled=region::compile_ordinary_function(&blocks,c,100,OrdinaryMemory).unwrap();
+    assert!(compiled.bytes.len()<=compiled.baseline_bytes);
+    unsafe{
+        let mem=mmap(std::ptr::null_mut(),4096,3,0x22,-1,0);assert_ne!(mem as isize,-1);
+        std::ptr::copy_nonoverlapping(compiled.bytes.as_ptr(),mem.cast::<u8>(),compiled.bytes.len());
+        assert_eq!(mprotect(mem,4096,5),0);
+        let f:extern "C" fn(*mut u8,u32)->u32=std::mem::transmute(mem);
+        for _ in 0..32{
+            let input=next();let mut data:[u8;32]=std::array::from_fn(|_|(next()>>24) as u8);
+            let mut expected=data;let mut r=[0u32,0,0,input,0];
+            for &i in &p{match i{
+                Inst::Store{src,offset,..}=>{let o=offset as usize;expected[o..o+4].copy_from_slice(&r[src].to_le_bytes());}
+                Inst::Load{dst,offset,..}=>{let o=offset as usize;r[dst]=u32::from_le_bytes(expected[o..o+4].try_into().unwrap());}
+                Inst::Pure(Op::Mov(d,s))=>r[d]=r[s],
+                Inst::Pure(Op::Imm(d,v))=>r[d]=v,
+                Inst::Pure(Op::Add(d,s))=>r[d]=r[d].wrapping_add(r[s]),
+                Inst::Fence=>{},
+                _=>unreachable!(),
+            }}
+            assert_eq!(f(data.as_mut_ptr(),input),r[0]);
+            assert_eq!(data,expected);
+        }
+        assert_eq!(munmap(mem,4096),0);
+    }
+ }
+}
