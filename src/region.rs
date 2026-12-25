@@ -335,3 +335,26 @@ fn emit_long_branch(){
  ];
  assert_eq!(&emit(&p).unwrap()[..5],&[0xe9,151,0,0,0]);
 }
+
+/// End-to-end compilation of the supported abstract machine.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum CompileError {Optimize(CfgError),Emit(EmitError)}
+#[derive(Clone,Debug)]
+pub struct Compiled {pub bytes:Vec<u8>,pub baseline_bytes:usize,pub work:usize}
+pub fn compile_function(blocks:&[Block],exit:RegionContract,budget:usize)->Result<Compiled,CompileError>{
+    let baseline=emit(blocks).map_err(CompileError::Emit)?;
+    let(q,work)=optimize_function(blocks,exit,budget).map_err(CompileError::Optimize)?;
+    let candidate=emit(&q).map_err(CompileError::Emit)?;
+    let baseline_bytes=baseline.len();
+    let bytes=if candidate.len()<baseline_bytes{candidate}else{baseline};
+    Ok(Compiled{bytes,baseline_bytes,work})
+}
+#[test]
+fn compile_function_removes_dead_code(){
+ let p=[
+    Block{instructions:vec![Inst::Pure(Op::Imm(2,42)),Inst::Pure(Op::Mov(0,4))],terminator:Terminator::Jump(1)},
+    Block{instructions:vec![],terminator:Terminator::Return}
+ ];
+ let c=compile_function(&p,RegionContract{live_out:[true,false,false,false,false],flags_live:false},100).unwrap();
+ assert_eq!(c.bytes,vec![0x89,0xf8,0xc3]);assert_eq!(c.baseline_bytes,8);assert!(c.work<=100);
+}
