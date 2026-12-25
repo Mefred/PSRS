@@ -607,9 +607,20 @@ pub mod wide {
                     let imm=if let Ssa::Const(c)=program[b]{Some((a,c))}
                         else if !matches!(v,Ssa::Sub(..)){if let Ssa::Const(c)=program[a]{Some((b,c))}else{None}}else{None};
                     if let Some((src,c))=imm{
-                        if c==(c as i32 as i64 as u64){
+                        if c==(c as i32 as i64 as u64)||matches!(v,Ssa::Mul(..))&&c.is_power_of_two(){
                             load(&mut p,dst,loc[src]);
                             let short=c==(c as i8 as i64 as u64);
+                            // Local encoding-aware residual: a power-of-two
+                            // multiplier is exactly a shift modulo 2^64.
+                            // Negative one is exactly NEG.
+                            if matches!(v,Ssa::Mul(..))&&(c.is_power_of_two()||c==u64::MAX){
+                                if c==u64::MAX{p.extend([0x48|(dst>>3),0xf7,0xd8|(dst&7)]);}
+                                else{let shift=c.trailing_zeros() as u8;
+                                    if shift==1{p.extend([0x48|(dst>>3),0xd1,0xe0|(dst&7)]);}
+                                    else if shift!=0{p.extend([0x48|(dst>>3),0xc1,0xe0|(dst&7),shift]);}
+                                }
+                                save(&mut p,loc[i],dst);continue
+                            }
                             p.push(0x48|(dst>>3));
                             if matches!(v,Ssa::Mul(..)){
                                 // IMUL reg,reg,imm: both REX.R and REX.B.
