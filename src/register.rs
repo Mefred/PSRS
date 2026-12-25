@@ -53,3 +53,49 @@ mod tests{
         }
     }
 }
+
+/// Exact encodings for the five supported caller-saved registers.
+impl Op {
+    pub fn bytes(self)->Vec<u8>{
+        let r=|i:usize|[0u8,1,2,6,7][i];
+        match self {
+            Self::Mov(d,s)=>vec![0x89,0xc0|(r(s)<<3)|r(d)],
+            Self::Add(d,s)=>vec![0x01,0xc0|(r(s)<<3)|r(d)],
+            Self::Sub(d,s)=>vec![0x29,0xc0|(r(s)<<3)|r(d)],
+            Self::Mul(d,k)=>{
+                let m=0xc0|(r(d)<<3)|r(d);
+                if let Ok(v)=i8::try_from(k as i32){vec![0x6b,m,v as u8]}
+                else{let mut p=vec![0x69,m];p.extend(k.to_le_bytes());p}
+            }
+            Self::Imm(d,v)=>{let mut p=vec![0xb8+r(d)];p.extend(v.to_le_bytes());p}
+            Self::Lea(d,b,i,s,c)=>{
+                assert!(s<4);
+                let m=(r(d)<<3)|4;let sib=(s<<6)|(r(i)<<3)|r(b);
+                if c==0{vec![0x8d,m,sib]}
+                else if let Ok(v)=i8::try_from(c as i32){vec![0x8d,0x40|m,sib,v as u8]}
+                else{let mut p=vec![0x8d,0x80|m,sib];p.extend(c.to_le_bytes());p}
+            }
+        }
+    }
+}
+/// Remove instructions that do not change the final linear observation.
+/// Only EAX is live at exit; flags and all other registers are dead.
+pub fn eliminate_dead(p:&[Op])->Vec<Op>{
+    let mut demand=Demand{coeff:[1,0,0,0,0],constant:0};
+    let mut kept=Vec::new();
+    for &op in p.iter().rev(){
+        let before=demand.before(op);
+        if before!=demand {kept.push(op);demand=before;}
+    }
+    kept.reverse();kept
+}
+#[cfg(test)]
+mod encoding_tests{
+    use super::*;
+    #[test]fn dead_register_write(){
+        let p=[Op::Imm(1,42),Op::Mov(0,4),Op::Add(0,3),Op::Imm(2,99)];
+        let q=eliminate_dead(&p);
+        assert_eq!(q.len(),2);
+        assert_eq!(q.iter().flat_map(|o|o.bytes()).collect::<Vec<_>>(),vec![0x89,0xf8,0x01,0xf0]);
+    }
+}
