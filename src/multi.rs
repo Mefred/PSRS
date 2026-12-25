@@ -59,3 +59,30 @@ mod tests{
     #[test]fn scaled_address(){assert_eq!(compile(Affine2{x:1,y:4,c:42}).len(),5);}
     #[test]fn residual_even(){assert_eq!(Affine2{x:6,y:10,c:14}.residual(32,2,0),Some((31,Affine2{x:3,y:5,c:7})));}
 }
+
+/// Bounded backward search over affine suffixes. Each attempted
+/// residual transition consumes one budget unit.
+pub fn synth(f:Affine2,budget:usize)->(Vec<u8>,usize){
+    use crate::synthesis::OPS;
+    let mut best=compile(f);
+    let mut work=0;
+    fn visit(f:Affine2,w:u32,path:&mut Vec<crate::synthesis::Op>,used:usize,best:&mut Vec<u8>,work:&mut usize,budget:usize){
+        let mut p=compile(f);p.pop();
+        for &o in path.iter().rev(){p.extend(o.bytes());}
+        p.push(0xc3);
+        if p.len()<best.len(){*best=p;}
+        if w==0{return}
+        for &o in OPS {
+            let n=used+o.len();
+            if n+3>=best.len(){continue}
+            if *work>=budget{return}
+            *work+=1;
+            let a=o.affine();
+            if let Some((nw,g))=f.residual(w,a.a as u32,a.b as u32){
+                path.push(o);visit(g,nw,path,n,best,work,budget);path.pop();
+            }
+        }
+    }
+    visit(f,32,&mut Vec::new(),0,&mut best,&mut work,budget);
+    (best,work)
+}
