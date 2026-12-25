@@ -362,3 +362,40 @@ fn live_flags_preserve_writers(){
  assert!(w<=1000);assert_eq!(q.len(),3);
  assert_eq!(q[1].bytes(),p[1].bytes());
 }
+
+#[test]
+fn randomized_region_contracts(){
+ fn execute(p:&[Op],mut r:[u32;N])->[u32;N]{
+    for &o in p{match o{
+        Op::Mov(d,s)=>r[d]=r[s],
+        Op::Add(d,s)=>r[d]=r[d].wrapping_add(r[s]),
+        Op::Sub(d,s)=>r[d]=r[d].wrapping_sub(r[s]),
+        Op::Mul(d,k)=>r[d]=r[d].wrapping_mul(k),
+        Op::Imm(d,v)=>r[d]=v,
+        Op::Lea(d,b,i,s,c)=>r[d]=r[b].wrapping_add(r[i]<<s).wrapping_add(c),
+    }}r
+ }
+ let mut seed=0x12345678u32;
+ let mut next=||{seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);seed};
+ for _ in 0..256{
+    let mut p=Vec::new();
+    for _ in 0..24{
+        let d=next() as usize%N;let s=next() as usize%N;
+        p.push(match next()%6{
+            0=>Op::Mov(d,s),1=>Op::Add(d,s),2=>Op::Sub(d,s),
+            3=>Op::Mul(d,next()),4=>Op::Imm(d,next()),
+            _=>Op::Lea(d,s,d,(next()%4) as u8,next())
+        });
+    }
+    let live_out=std::array::from_fn(|i|next()&(1<<i)!=0);
+    for flags_live in [false,true]{
+      let c=RegionContract{live_out,flags_live};
+      let(q,w)=optimize_region(&p,c,200).unwrap();assert!(w<=200);
+      assert!(q.iter().map(|o|o.bytes().len()).sum::<usize>()<=p.iter().map(|o|o.bytes().len()).sum::<usize>());
+      for _ in 0..16{
+        let r=std::array::from_fn(|_|next());let a=execute(&p,r);let b=execute(&q,r);
+        for i in 0..N{if live_out[i]{assert_eq!(a[i],b[i]);}}
+      }
+    }
+ }
+}
