@@ -537,8 +537,9 @@ fn memory_forwarding_invalidations(){
 /// Retain the original encoding if the optimized candidate is larger.
 pub fn compile_ordinary_function(blocks:&[Block],exit:RegionContract,budget:usize,memory:OrdinaryMemory)->Result<Compiled,CompileError>{
     let baseline=emit(blocks).map_err(CompileError::Emit)?;
-    let mut q=Vec::with_capacity(blocks.len());
-    for b in blocks{
+    let merged=merge_linear_blocks(blocks).map_err(CompileError::Optimize)?;
+    let mut q=Vec::with_capacity(merged.len());
+    for b in &merged{
         let instructions=forward_memory(&b.instructions,memory).and_then(|p|eliminate_dead_stores(&p,memory)).map_err(|e|CompileError::Optimize(CfgError::Region(e)))?;
         q.push(Block{instructions,terminator:b.terminator});
     }
@@ -606,4 +607,51 @@ fn dead_store_exact_overwrite(){
     assert_eq!(eliminate_dead_stores(&[a,barrier,b],OrdinaryMemory).unwrap().len(),3);
  }
  assert_eq!(eliminate_dead_stores(&[a,Inst::Load{dst:0,base:4,offset:4},b],OrdinaryMemory).unwrap().len(),2);
+}
+
+/// Merge straight-line edges with a unique incoming edge. Entry block
+/// is never absorbed, and cycles retain their original execution.
+pub fn merge_linear_blocks(blocks:&[Block])->Result<Vec<Block>,CfgError>{
+    let mut p=compact_cfg(blocks)?;
+    let n=p.len();
+    let mut incoming=vec![0usize;n];
+    for b in &p{match b.terminator{
+        Terminator::Return=>{},
+        Terminator::Jump(t)=>incoming[t]+=1,
+        Terminator::Branch{yes,no}=>{incoming[yes]+=1;incoming[no]+=1;}
+    }}
+    let mut removed=vec![false;n];
+    // Start at chain heads, including entry, then handle remaining cycles.
+    let mut order:Vec<_>=(0..n).filter(|&i|i==0||incoming[i]!=1).collect();
+    order.extend(0..n);
+    for i in order{
+        if removed[i]{continue}
+        while let Terminator::Jump(t)=p[i].terminator{
+            if t==0||t==i||removed[t]||incoming[t]!=1{break}
+            let tail=std::mem::take(&mut p[t].instructions);
+            p[i].instructions.extend(tail);
+            p[i].terminator=p[t].terminator;
+            removed[t]=true;
+        }
+    }
+    compact_cfg(&p)
+}
+#[test]
+fn merge_enables_cross_block_forwarding(){
+ let p=[
+    Block{instructions:vec![Inst::Store{src:3,base:4,offset:128}],terminator:Terminator::Jump(1)},
+    Block{instructions:vec![Inst::Load{dst:0,base:4,offset:128}],terminator:Terminator::Return}
+ ];
+ let q=merge_linear_blocks(&p).unwrap();assert_eq!(q.len(),1);
+ let c=compile_ordinary_function(&p,RegionContract{live_out:[true,false,false,false,false],flags_live:false},100,OrdinaryMemory).unwrap();
+ assert_eq!(c.bytes.len(),9);assert_eq!(c.baseline_bytes,13);
+}
+#[test]
+fn merge_preserves_cycle(){
+ let p=[
+    Block{instructions:vec![Inst::Pure(Op::Add(0,3))],terminator:Terminator::Jump(1)},
+    Block{instructions:vec![Inst::Pure(Op::Sub(0,3))],terminator:Terminator::Jump(0)}
+ ];
+ let q=merge_linear_blocks(&p).unwrap();
+ assert_eq!(q.len(),1);assert_eq!(q[0].instructions.len(),2);assert_eq!(q[0].terminator,Terminator::Jump(0));
 }
