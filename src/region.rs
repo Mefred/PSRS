@@ -527,3 +527,25 @@ fn memory_forwarding_invalidations(){
  let q=forward_memory(&[Inst::Load{dst:4,base:4,offset:0},load],OrdinaryMemory).unwrap();
  assert!(matches!(q[1],Inst::Load{..}));
 }
+
+/// Compile with explicit ordinary-memory assumptions for all blocks.
+/// Retain the original encoding if the optimized candidate is larger.
+pub fn compile_ordinary_function(blocks:&[Block],exit:RegionContract,budget:usize,memory:OrdinaryMemory)->Result<Compiled,CompileError>{
+    let baseline=emit(blocks).map_err(CompileError::Emit)?;
+    let mut q=Vec::with_capacity(blocks.len());
+    for b in blocks{
+        let instructions=forward_memory(&b.instructions,memory).map_err(|e|CompileError::Optimize(CfgError::Region(e)))?;
+        q.push(Block{instructions,terminator:b.terminator});
+    }
+    let mut c=compile_function(&q,exit,budget)?;
+    c.baseline_bytes=baseline.len();
+    if c.bytes.len()>baseline.len(){c.bytes=baseline;}
+    Ok(c)
+}
+#[test]
+fn compile_forwarded_memory(){
+ let p=[Block{instructions:vec![Inst::Store{src:3,base:4,offset:128},Inst::Load{dst:0,base:4,offset:128}],terminator:Terminator::Return}];
+ let c=compile_ordinary_function(&p,RegionContract{live_out:[true,false,false,false,false],flags_live:false},100,OrdinaryMemory).unwrap();
+ assert_eq!(c.baseline_bytes,13);
+ assert_eq!(c.bytes.len(),9);
+}
