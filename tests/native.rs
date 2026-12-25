@@ -498,3 +498,32 @@ fn native_wide_program(){
     }
  }
 }
+
+#[test]
+fn native_general_ssa(){
+ use psrs::wide::{Ssa,compile_ssa};
+ let mut seed=0x123456789abcdef0u64;
+ let mut next=||{seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);seed^(seed>>31)};
+ for _ in 0..256{
+    let mut p:Vec<Ssa>=(0..6).map(Ssa::Arg).collect();
+    for i in 6..48{
+        let a=(next()%i as u64) as usize;let b=(next()%i as u64) as usize;
+        p.push(match next()%7{0=>Ssa::Const(next()),1=>Ssa::Add(a,b),2=>Ssa::Sub(a,b),3=>Ssa::Mul(a,b),4=>Ssa::And(a,b),5=>Ssa::Or(a,b),_=>Ssa::Xor(a,b)});
+    }
+    let code=compile_ssa(&p).unwrap();assert!(code.len()<4096);
+    unsafe{
+        let mem=mmap(std::ptr::null_mut(),4096,3,0x22,-1,0);assert_ne!(mem as isize,-1);
+        std::ptr::copy_nonoverlapping(code.as_ptr(),mem.cast::<u8>(),code.len());
+        assert_eq!(mprotect(mem,4096,5),0);
+        let f:extern "C" fn(u64,u64,u64,u64,u64,u64)->u64=std::mem::transmute(mem);
+        for _ in 0..64{
+            let x:[u64;6]=std::array::from_fn(|_|next());let mut v:Vec<u64>=Vec::new();
+            for &op in &p{
+                let r=match op{Ssa::Arg(a)=>x[a as usize],Ssa::Const(c)=>c,Ssa::Add(a,b)=>v[a].wrapping_add(v[b]),Ssa::Sub(a,b)=>v[a].wrapping_sub(v[b]),Ssa::Mul(a,b)=>v[a].wrapping_mul(v[b]),Ssa::And(a,b)=>v[a]&v[b],Ssa::Or(a,b)=>v[a]|v[b],Ssa::Xor(a,b)=>v[a]^v[b]};v.push(r);
+            }
+            assert_eq!(f(x[0],x[1],x[2],x[3],x[4],x[5]),*v.last().unwrap());
+        }
+        assert_eq!(munmap(mem,4096),0);
+    }
+ }
+}
