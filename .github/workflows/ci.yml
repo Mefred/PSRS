@@ -1,0 +1,13 @@
+name: PSRS CI
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable
+      - run: cargo +stable test
+      - run: cargo +stable test --release
+      - run: cargo +stable build --release
