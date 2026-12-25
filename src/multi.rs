@@ -106,6 +106,19 @@ pub fn synth(f:Affine2,budget:usize)->(Vec<u8>,usize){
         p.extend([0x6b,0xc0,k as u8,0xc3]);
         if p.len()<best.len(){best=p;}
     }
+    // Extract powers of two; choose signed representatives of the
+    // reduced-width coefficients to exploit sign-extended immediates.
+    let shift=(f.x|f.y|f.c).trailing_zeros().min(31);
+    for t in 1..=shift {
+        let signed=|v:u32| ((v as i32)>>t) as u32;
+        let g=Affine2{x:signed(f.x),y:signed(f.y),c:signed(f.c)};
+        let suffix=if t==1{2}else{3};
+        if compile_len(g)+suffix<best.len(){
+            let mut p=compile(g);p.pop();
+            if t==1{p.extend([0xd1,0xe0]);}else{p.extend([0xc1,0xe0,t as u8]);}
+            p.push(0xc3);best=p;
+        }
+    }
     if budget==0{return (best,0)}
     let steps:Vec<_>=OPS.iter().map(|&o|{
         let a=o.affine();
@@ -182,4 +195,11 @@ fn constructive_common_factor(){
 fn derived_factor_23(){
  let f=Affine2{x:23*11,y:23*8,c:23*7};
  let (p,w)=synth(f,0);assert_eq!(w,0);assert!(p.len()<compile(f).len());
+}
+
+#[test]
+fn constructive_signed_shift(){
+ let f=Affine2{x:0xffffff00,y:0xfffffe00,c:0xffffff00};
+ let (p,w)=synth(f,0);
+ assert_eq!(w,0);assert!(p.len()<compile(f).len());
 }
