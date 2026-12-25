@@ -172,3 +172,65 @@ fn compact_remaps_loop_and_dead_blocks(){
  assert_eq!(q[0].terminator,Terminator::Jump(1));
  assert_eq!(q[1].terminator,Terminator::Branch{yes:1,no:2});
 }
+
+/// Thread empty unconditional jump blocks. Cycles are retained rather
+/// than incorrectly replacing nontermination with a return.
+pub fn thread_jumps(blocks:&[Block])->Result<Vec<Block>,CfgError>{
+    let mut q=compact_cfg(blocks)?;
+    let n=q.len();
+    let mut resolved=vec![None;n];
+    for start in 0..n{
+        if resolved[start].is_some(){continue}
+        let mut path=Vec::new();let mut cur=start;
+        let target=loop{
+            if let Some(t)=resolved[cur]{break t}
+            if path.contains(&cur){break cur}
+            if !q[cur].instructions.is_empty(){break cur}
+            match q[cur].terminator{
+                Terminator::Jump(t)=>{path.push(cur);cur=t;}
+                _=>break cur
+            }
+        };
+        resolved[cur]=Some(target);
+        for i in path{resolved[i]=Some(target);}
+    }
+    for b in &mut q{
+        let resolve=|t:usize|resolved[t].unwrap_or(t);
+        b.terminator=match b.terminator{
+            Terminator::Return=>Terminator::Return,
+            Terminator::Jump(t)=>Terminator::Jump(resolve(t)),
+            Terminator::Branch{yes,no}=>{
+                let yes=resolve(yes);let no=resolve(no);
+                if yes==no{Terminator::Jump(yes)}else{Terminator::Branch{yes,no}}
+            }
+        };
+    }
+    compact_cfg(&q)
+}
+/// Compiler entry point: simplify control flow, optimize regions, then
+/// simplify again to exploit newly empty blocks.
+pub fn optimize_function(blocks:&[Block],exit:RegionContract,budget:usize)->Result<(Vec<Block>,usize),CfgError>{
+    let q=thread_jumps(blocks)?;
+    let(q,w)=optimize_cfg(&q,exit,budget)?;
+    Ok((thread_jumps(&q)?,w))
+}
+#[test]
+fn thread_empty_chain(){
+ let p=[
+    Block{instructions:vec![],terminator:Terminator::Jump(1)},
+    Block{instructions:vec![],terminator:Terminator::Jump(2)},
+    Block{instructions:vec![],terminator:Terminator::Return}
+ ];
+ let q=thread_jumps(&p).unwrap();assert_eq!(q.len(),2);
+ assert_eq!(q[0].terminator,Terminator::Jump(1));
+ assert_eq!(q[1].terminator,Terminator::Return);
+}
+#[test]
+fn thread_preserves_nontermination(){
+ let p=[
+    Block{instructions:vec![],terminator:Terminator::Jump(1)},
+    Block{instructions:vec![],terminator:Terminator::Jump(0)}
+ ];
+ let q=thread_jumps(&p).unwrap();assert_eq!(q.len(),1);
+ assert_eq!(q[0].terminator,Terminator::Jump(0));
+}
