@@ -17,7 +17,8 @@ fn oracle(w:u32,max:usize)->HashMap<(u64,u64),usize> {
     out
 }
 fn main() {
-    println!("width,budget,cases,baseline_bytes,result_bytes,optimal_bytes,optimal_cases,incomplete,transitions,rejected,visited,dominated,elapsed_ns");
+    println!("memo,width,budget,cases,baseline_bytes,result_bytes,optimal_bytes,optimal_cases,incomplete,transitions,rejected,visited,dominated,elapsed_ns");
+    for memo in [false,true] {
     for w in [4,8,16,32] {
         let exact=oracle(w,9);
         for budget in [0,10,100,1000,10000] {
@@ -27,7 +28,7 @@ fn main() {
                 let p=vec![a,b,c];
                 let target=p.iter().fold(identity(w),|v,o|compose(o.affine(),v,w));
                 let baseline=cost(&p);
-                let s=synth(w,p,budget);
+                let s=synth_with_memo(w,p,budget,memo);
                 let result=cost(&s.best);
                 let optimum=exact[&(target.a,target.b)];
                 assert!(optimum<=result && result<=baseline);
@@ -36,7 +37,8 @@ fn main() {
                 totals[5]+=usize::from(s.incomplete); totals[6]+=s.transitions;
                 totals[7]+=s.rejected; totals[8]+=s.visited; totals[9]+=s.dominated;
             }}}
-            println!("{w},{budget},{},{},{},{},{},{},{},{},{},{},{}",totals[0],totals[1],totals[2],totals[3],totals[4],totals[5],totals[6],totals[7],totals[8],totals[9],start.elapsed().as_nanos());
+            println!("{memo},{w},{budget},{},{},{},{},{},{},{},{},{},{},{}",totals[0],totals[1],totals[2],totals[3],totals[4],totals[5],totals[6],totals[7],totals[8],totals[9],start.elapsed().as_nanos());
         }
     }
+}
 }
