@@ -3,7 +3,7 @@ use crate::{Affine,synthesis::{self,Op}};
 pub fn compile(target:Affine,budget:usize)->Vec<u8>{
     let f=target.project(32);
     let s=synthesis::synth_dynamic(32,f,budget);
-    let mut best=vec![0x89,0xf8];
+    let mut best=vec![0x97]; // Both EAX and EDI are caller-saved.
     for op in &s.best {best.extend(op.bytes());}
     let mut consider=|p:Vec<u8>|{if p.len()<best.len(){best=p;}};
     // Direct register transfer is unnecessary for constant materialization.
@@ -122,3 +122,6 @@ mod modular_entry_tests {
         assert!(compile(Affine{a:0xffffff02,b:0},1000).len()<=6);
     }
 }
+
+#[cfg(test)]
+mod exchange_tests { use super::*; #[test]fn identity(){assert_eq!(compile(Affine{a:1,b:0},100),vec![0x97,0xc3]);} }
