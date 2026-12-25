@@ -1,4 +1,5 @@
 use crate::{Affine, preimage};
+use std::collections::HashMap;
 
 
 // Fixed EAX input/output, low 1..32 bits demanded, flags dead.
@@ -38,7 +39,7 @@ pub fn identity(w:u32)->Affine {
     if w==0 { Affine{a:0,b:0} } else { Affine{a:1,b:0}.project(w) }
 }
 pub fn cost(p:&[Op])->usize { p.iter().map(|o|o.len()).sum() }
-pub struct Search { pub left:usize, pub incomplete:bool, pub best:Vec<Op>, pub transitions:usize, pub rejected:usize, pub visited:usize, best_cost:usize }
+pub struct Search { pub left:usize, pub incomplete:bool, pub best:Vec<Op>, pub transitions:usize, pub rejected:usize, pub visited:usize, best_cost:usize, seen:HashMap<(u32,u64,u64),usize>, pub dominated:usize }
 impl Search {
     fn visit(&mut self,w:u32,target:Affine,used:usize,path:&mut Vec<Op>) {
         self.visited+=1;
@@ -46,6 +47,10 @@ impl Search {
             if used<self.best_cost { self.best=path.iter().rev().copied().collect(); self.best_cost=used; }
             return;
         }
+        let key=(w,target.a,target.b);
+        if self.seen.get(&key).is_some_and(|&old|old<=used) { self.dominated+=1; return; }
+        // Only record a state after complete exploration. Incomplete states
+        // must never be used as proofs of infeasibility.
         for &op in OPS {
             let c=op.len();
             if used+c>=self.best_cost { continue; }
@@ -61,7 +66,9 @@ impl Search {
             path.push(op);
             self.visit(a.fixed_bits,Affine{a:a.base,b:b.base},used+c,path);
             path.pop();
+            if self.incomplete { return; }
         }
+        if self.seen.len()<4096 { self.seen.insert(key,used); }
     }
 }
 pub fn synth(w:u32,baseline:Vec<Op>,budget:usize)->Search {
@@ -70,7 +77,7 @@ pub fn synth(w:u32,baseline:Vec<Op>,budget:usize)->Search {
     assert!(baseline.iter().all(|o| match o { Op::Shift(s) => (1..=31).contains(s), _ => true }));
     let target=baseline.iter().fold(identity(w),|v,o|compose(o.affine(),v,w));
     let best_cost=cost(&baseline);
-    let mut s=Search{left:budget,incomplete:false,best:baseline,transitions:0,rejected:0,visited:0,best_cost};
+    let mut s=Search{left:budget,incomplete:false,best:baseline,transitions:0,rejected:0,visited:0,best_cost,seen:HashMap::new(),dominated:0};
     s.visit(w,target,0,&mut Vec::new());
     assert_eq!(s.best.iter().fold(identity(w),|v,o|compose(o.affine(),v,w)),target);
     s
