@@ -213,6 +213,38 @@ pub mod wide {
         let (p,w)=compile(f,100);
         assert!(p.len()<compile(f,0).0.len());assert!(w<=100);
     }
+    /// Compile a full-width bitwise mask/rotate transformation.
+    /// Semantics: ((x.rotate_left(rotation) & keep) ^ flip).
+    /// All constants are exact, flags dead, SysV RDI -> RAX.
+    pub fn compile_bits(rotation:u32,keep:u64,flip:u64)->Vec<u8>{
+        if keep==0{let mut p=constant(flip);p.push(0xc3);return p}
+        let mut p=vec![0x48,0x89,0xf8];
+        let r=(rotation%64) as u8;
+        if r!=0{
+            let (modrm,k)=if r<=32{(0xc0,r)}else{(0xc8,64-r)};
+            if k==1{p.extend([0x48,0xd1,modrm]);}
+            else{p.extend([0x48,0xc1,modrm,k]);}
+        }
+        fn mask_op(p:&mut Vec<u8>,v:u64,and:bool){
+            if (and&&v==u64::MAX)||(!and&&v==0){return}
+            if !and&&v==u64::MAX{p.extend([0x48,0xf7,0xd0]);return}
+            if let Ok(k)=i8::try_from(v as i64){p.extend([0x48,0x83,if and{0xe0}else{0xf0},k as u8]);}
+            else if let Ok(k)=i32::try_from(v as i64){p.extend([0x48,if and{0x25}else{0x35}]);p.extend(k.to_le_bytes());}
+            else if and&&v<=u32::MAX as u64{
+                if v==u32::MAX as u64{p.extend([0x89,0xc0]);}
+                else{p.push(0x25);p.extend((v as u32).to_le_bytes());}
+            }else{
+                p.extend([0x48,0xb9]);p.extend(v.to_le_bytes());p.extend([0x48,if and{0x21}else{0x31},0xc8]);
+            }
+        }
+        mask_op(&mut p,keep,true);mask_op(&mut p,flip,false);
+        p.push(0xc3);p
+    }
+    #[test]
+    fn wide_bits_encodings(){
+        assert_eq!(compile_bits(0,0,0),vec![0x31,0xc0,0xc3]);
+        assert_eq!(compile_bits(63,u64::MAX,0),vec![0x48,0x89,0xf8,0x48,0xd1,0xc8,0xc3]);
+    }
     /// Two independent full-width SysV arguments, RDI and RSI.
     #[derive(Clone,Copy,Debug,PartialEq,Eq)]
     pub struct Affine2 {pub x:u64,pub y:u64,pub c:u64}
