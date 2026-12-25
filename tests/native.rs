@@ -501,7 +501,7 @@ fn native_wide_program(){
 
 #[test]
 fn native_general_ssa(){
- use psrs::wide::{Ssa,compile_ssa};
+ use psrs::wide::{Ssa,compile_ssa,optimize_ssa};
  let mut seed=0x123456789abcdef0u64;
  let mut next=||{seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);seed^(seed>>31)};
  for _ in 0..256{
@@ -510,7 +510,7 @@ fn native_general_ssa(){
         let a=(next()%i as u64) as usize;let b=(next()%i as u64) as usize;
         p.push(match next()%7{0=>Ssa::Const(next()),1=>Ssa::Add(a,b),2=>Ssa::Sub(a,b),3=>Ssa::Mul(a,b),4=>Ssa::And(a,b),5=>Ssa::Or(a,b),_=>Ssa::Xor(a,b)});
     }
-    let code=compile_ssa(&p).unwrap();assert!(code.len()<4096);
+    let baseline=compile_ssa(&p).unwrap();let optimized=optimize_ssa(&p,100).unwrap();assert!(optimized.bytes.len()<=baseline.len());assert!(optimized.transitions<=100);let code=optimized.bytes;assert!(code.len()<4096);
     unsafe{
         let mem=mmap(std::ptr::null_mut(),4096,3,0x22,-1,0);assert_ne!(mem as isize,-1);
         std::ptr::copy_nonoverlapping(code.as_ptr(),mem.cast::<u8>(),code.len());
