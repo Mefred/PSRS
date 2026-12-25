@@ -220,6 +220,22 @@ mod derived_tests {
     }
 }
 
+/// Admissible lower bound for the affine instruction grammar, including
+/// derived immediate instructions. Not a bound for unrestricted x86.
+pub fn lower_bound(w:u32,f:Affine)->usize {
+    if f==identity(w){return 0}
+    // A sequence shorter than four bytes must be a single instruction.
+    // Check all two-byte forms, then all possible three-byte forms
+    // algebraically, without enumerating their immediate operands.
+    for op in [Op::Zero,Op::Neg,Op::Inc,Op::Dec,Op::Not,Op::Shift(1)] {
+        if op.affine().project(w)==f{return 2}
+    }
+    let signed=|v:u64| ((v << (64-w)) as i64 >> (64-w)) as i32;
+    if (f.a==1 && i8::try_from(signed(f.b)).is_ok()) ||
+       (f.b==0 && (i8::try_from(signed(f.a)).is_ok() || f.a.is_power_of_two() || [3,5,9].contains(&f.a))) {return 3}
+    4
+}
+
 /** Dynamic constructive completion at each residual state.
  * Exhaustiveness is relative to the fixed grammar plus these completions,
  * not the entire x86 instruction set.
@@ -234,6 +250,7 @@ pub fn synth_dynamic(w:u32,target:Affine,budget:usize)->Search {
             if used<s.best_cost {s.best=path.iter().rev().copied().collect();s.best_cost=used;}
             return
         }
+        if used+lower_bound(w,f)>=s.best_cost{return}
         // Charge constructive completion separately from fixed transitions.
         if s.left==0 {s.incomplete=true;return}
         s.left-=1;s.transitions+=1;
@@ -336,5 +353,25 @@ mod constant_tests {
         assert_eq!(cost(&p),5);
         assert_eq!(p[0].bytes(),vec![0xb8,0x78,0x56,0x34,0x12]);
         assert_eq!(cost(&derive(32,Affine{a:0,b:0})),2);
+    }
+}
+
+#[cfg(test)]
+mod bound_tests {
+    use super::*;
+    #[test]
+    fn single_instruction_bounds() {
+        for w in 1..=32 {
+            for op in OPS.iter().copied().chain((-128i16..=127).flat_map(|k|[Op::Add(k as i8),Op::Mul(k as i8)])).chain((1..32).map(Op::Shift)) {
+                assert!(lower_bound(w,op.affine().project(w))<=op.len());
+            }
+        }
+    }
+    #[test]
+    fn two_instruction_bounds() {
+        for w in 1..=8 {for &a in OPS {for &b in OPS {
+            let f=compose(b.affine(),a.affine(),w);
+            assert!(lower_bound(w,f)<=a.len()+b.len());
+        }}}
     }
 }
