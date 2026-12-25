@@ -377,7 +377,7 @@ pub mod wide {
                 let (map,bytes)=candidate(i);
                 let Some(res)=routing_residual(&d,&map) else{continue};
                 let actual=compose_routing(&map,&res)?;
-                assert!(actual.iter().zip(d).all(|(a,b)|*b==Bit::Any||a==b));
+                assert!(actual.iter().zip(d).all(|(a,b)|b==Bit::Any||*a==b));
                 let mut p=compile_routing(&res)?;p.pop();p.extend(bytes);p.extend(&tail);p.push(0xc3);
                 if p.len()<best.len(){best=p;}
             }
