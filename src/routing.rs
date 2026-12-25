@@ -183,12 +183,12 @@ pub fn compile(baseline:Vec<Op>,budget:usize)->Vec<u8>{
     let d=evaluate(&baseline);
     let mut p=synth(baseline,u32::MAX,budget).best;
     if let Some(q)=derive(&d){if cost(&q)<cost(&p){p=q;}}
-    let mut bytes=vec![0x89,0xf8];
+    let mut bytes=vec![0x97];
     for &op in &p {bytes.extend(op.bytes());}
-    // SysV input EDI is caller-saved: operate in place and move
-    // the result only when necessary. Byte-immediate AL operations
+    // One-byte XCHG EAX,EDI is legal at this SysV boundary: both
+    // registers are caller-saved. Byte-immediate AL operations
     // preserve upper bits and can replace full-width masks.
-    let mut short=vec![0x89,0xf8];
+    let mut short=vec![0x97];
     for &op in &p {
         match op {
             Op::And(m) if m&0xffffff00==0xffffff00=>short.extend([0x24,m as u8]),
@@ -231,7 +231,7 @@ pub fn compile(baseline:Vec<Op>,budget:usize)->Vec<u8>{
             }
         }
         if valid {
-            let mut q=vec![0x89,0xf8];
+            let mut q=vec![0x97];
             if mask!=u32::MAX {q.extend(Op::And(mask).bytes());}
             if invert_all {q.extend(Op::Not.bytes());}
             if q.len()<bytes.len(){bytes=q;}
@@ -254,4 +254,10 @@ mod derived_routing_tests {
         let p=vec![Op::And(0x12345678),Op::And(0x00ffffff)];
         assert_eq!(cost(&derive(&evaluate(&p)).unwrap()),5);
     }
+}
+
+#[cfg(test)]
+mod transfer_tests {
+ use super::*;
+ #[test]fn one_byte_transfer(){assert_eq!(compile(vec![],0),vec![0x97,0xc3]);}
 }
