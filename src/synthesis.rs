@@ -31,6 +31,27 @@ const fn steps()->[ResidualStep;OPS.len()] {
     out
 }
 const STEPS:[ResidualStep;OPS.len()]=steps();
+// Eliminate globally equivalent instructions only when a no-larger
+// encoding exists. Flags are dead and all forms use the same register.
+const fn active()->[bool;OPS.len()] {
+    let mut out=[true;OPS.len()];
+    let mut i=0;
+    while i<OPS.len() {
+        let a=OPS[i].affine();
+        let mut j=0;
+        while j<OPS.len() {
+            let b=OPS[j].affine();
+            if a.a==b.a && a.b==b.b &&
+                (OPS[j].len()<OPS[i].len() || (OPS[j].len()==OPS[i].len() && j<i)) {
+                out[i]=false;
+            }
+            j+=1;
+        }
+        i+=1;
+    }
+    out
+}
+const ACTIVE:[bool;OPS.len()]=active();
 
 type Entry = ((u32,u64,u64),usize);
 const MEMO_SLOTS: usize = 128;
@@ -57,7 +78,7 @@ impl Op {
             Self::Lea3 => Affine{a:3,b:0}, Self::Lea5 => Affine{a:5,b:0}, Self::Lea9 => Affine{a:9,b:0},
         }
     }
-    pub fn len(self) -> usize { match self { Self::Shift(1)|Self::Neg|Self::Zero|Self::Inc|Self::Dec|Self::Not => 2, _ => 3 } }
+    pub const fn len(self) -> usize { match self { Self::Shift(1)|Self::Neg|Self::Zero|Self::Inc|Self::Dec|Self::Not => 2, _ => 3 } }
     pub fn bytes(self) -> Vec<u8> {
         match self {
             Self::Add(d) => vec![0x83,0xc0,d as u8],
@@ -95,6 +116,7 @@ impl Search {
         // Only record a state after complete exploration. Incomplete states
         // must never be used as proofs of infeasibility.
         for (i,&op) in OPS.iter().enumerate() {
+            if !ACTIVE[i] {continue;}
             let c=op.len();
             if used+c>=self.best_cost { continue; }
             if self.left==0 { self.incomplete=true; return; }
