@@ -19,3 +19,8 @@ jobs:
         with:
           name: psrs-dynamic-sweep
           path: dynamic.csv
+      - run: cargo run --release --example external | python3 benchmarks/external.py > external.csv
+      - uses: actions/upload-artifact@v4
+        with:
+          name: psrs-external-comparison
+          path: external.csv
