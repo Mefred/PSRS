@@ -511,7 +511,7 @@ pub fn forward_memory(p:&[Inst],_:OrdinaryMemory)->Result<Vec<Inst>,RegionError>
 }
 /// Opt-in memory optimization followed by ordinary region synthesis.
 pub fn optimize_ordinary_memory(p:&[Inst],contract:RegionContract,budget:usize,memory:OrdinaryMemory)->Result<(Vec<Inst>,usize),RegionError>{
-    optimize(&forward_memory(p,memory)?,contract,budget)
+    optimize(&eliminate_dead_stores(&forward_memory(p,memory)?,memory)?,contract,budget)
 }
 #[test]
 fn memory_forwarding_contract(){
@@ -539,7 +539,7 @@ pub fn compile_ordinary_function(blocks:&[Block],exit:RegionContract,budget:usiz
     let baseline=emit(blocks).map_err(CompileError::Emit)?;
     let mut q=Vec::with_capacity(blocks.len());
     for b in blocks{
-        let instructions=forward_memory(&b.instructions,memory).map_err(|e|CompileError::Optimize(CfgError::Region(e)))?;
+        let instructions=forward_memory(&b.instructions,memory).and_then(|p|eliminate_dead_stores(&p,memory)).map_err(|e|CompileError::Optimize(CfgError::Region(e)))?;
         q.push(Block{instructions,terminator:b.terminator});
     }
     let mut c=compile_function(&q,exit,budget)?;
@@ -567,4 +567,43 @@ fn memory_disjoint_and_overlapping_words(){
     let q=forward_memory(&[store,Inst::Store{src:2,base:4,offset},load],OrdinaryMemory).unwrap();
     assert!(matches!(q[2],Inst::Load{..}));
  }
+}
+
+/// Remove earlier stores completely overwritten by a later same-address
+/// store, under the ordinary-memory contract. Any intervening potentially
+/// aliasing load, fence, or address-register write blocks elimination.
+pub fn eliminate_dead_stores(p:&[Inst],_:OrdinaryMemory)->Result<Vec<Inst>,RegionError>{
+    for &i in p{validate_inst(i)?;}
+    const CAP:usize=16;
+    let mut facts:Vec<(usize,i32)>=Vec::with_capacity(CAP);
+    let mut out=Vec::with_capacity(p.len());
+    for &i in p.iter().rev(){
+        match i{
+            Inst::Store{base,offset,..}=>{
+                if facts.contains(&(base,offset)){continue}
+                if facts.len()==CAP{facts.remove(0);}
+                facts.push((base,offset));
+            }
+            Inst::Load{dst,base,offset}=>{
+                facts.retain(|&(b,o)|b!=dst&&b==base&&(i64::from(o)-i64::from(offset)).abs()>=4);
+            }
+            Inst::Fence=>facts.clear(),
+            Inst::Pure(o)=>{
+                let d=match o{Op::Mov(d,_)|Op::Add(d,_)|Op::Sub(d,_)|Op::Mul(d,_)|Op::Imm(d,_)|Op::Lea(d,..)=>d};
+                facts.retain(|&(b,_)|b!=d);
+            }
+        }
+        out.push(i);
+    }
+    out.reverse();Ok(out)
+}
+#[test]
+fn dead_store_exact_overwrite(){
+ let a=Inst::Store{src:3,base:4,offset:0};
+ let b=Inst::Store{src:2,base:4,offset:0};
+ assert_eq!(eliminate_dead_stores(&[a,b],OrdinaryMemory).unwrap().len(),1);
+ for barrier in [Inst::Fence,Inst::Load{dst:0,base:4,offset:1},Inst::Pure(Op::Mov(4,4)),Inst::Load{dst:0,base:1,offset:0}]{
+    assert_eq!(eliminate_dead_stores(&[a,barrier,b],OrdinaryMemory).unwrap().len(),3);
+ }
+ assert_eq!(eliminate_dead_stores(&[a,Inst::Load{dst:0,base:4,offset:4},b],OrdinaryMemory).unwrap().len(),2);
 }
