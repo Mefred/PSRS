@@ -61,6 +61,34 @@ pub fn compile(target:Affine,budget:usize)->Vec<u8>{
             }
         }
     }
+    // A scaled index without a base can encode a power-of-two
+    // coefficient and arbitrary displacement in one instruction.
+    for scale in 0..=3u8 {
+        if f.a==1u64<<scale {
+            let mut p=vec![0x8d,0x04,(scale<<6)|0x3d];
+            p.extend((f.b as u32).to_le_bytes());consider(p);
+        }
+    }
+    // For even coefficients, solve the modular preimage of a shift.
+    // A signed representative of the reduced-width coefficient may fit
+    // an imm8 even when the original coefficient does not.
+    for shift in 1..=31u32 {
+        let mask=(1u32<<shift)-1;
+        if ((f.a|f.b) as u32)&mask!=0 {continue}
+        let n=32-shift;
+        let k=(((f.a as u32>>shift)<<(32-n)) as i32)>>(32-n);
+        let d=(((f.b as u32>>shift)<<(32-n)) as i32)>>(32-n);
+        if let Ok(k)=i8::try_from(k) {
+            let mut p=vec![0x6b,0xc7,k as u8];
+            if d!=0 {
+                if let Ok(d)=i8::try_from(d){p.extend([0x83,0xc0,d as u8]);}
+                else {p.push(0x05);p.extend(d.to_le_bytes());}
+            }
+            if shift==1 {p.extend([0xd1,0xe0]);}
+            else {p.extend([0xc1,0xe0,shift as u8]);}
+            consider(p);
+        }
+    }
     best.push(0xc3);best
 }
 #[cfg(test)]
@@ -82,5 +110,15 @@ mod two_register_tests {
     fn scaled_coefficient_with_displacement(){
         // 1001*x+42 = 8*(125*x)+x+42.
         assert_eq!(compile(Affine{a:1001,b:42},1000).len(),8);
+    }
+}
+
+#[cfg(test)]
+mod modular_entry_tests {
+    use super::*;
+    #[test]
+    fn scaled_index_and_signed_preimage(){
+        assert!(compile(Affine{a:4,b:0x12345678},1000).len()<=8);
+        assert!(compile(Affine{a:0xffffff02,b:0},1000).len()<=6);
     }
 }
