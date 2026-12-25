@@ -275,7 +275,20 @@ pub fn optimize_region(p:&[Op],c:RegionContract,budget:usize)->Result<(Vec<Op>,u
         let target=downstream.map(|d|d.before(b).before(a));
         let cost=a.bytes().len()+b.bytes().len();
         let mut candidate=None;
+        // Construct exact pair compositions before trying the small grammar.
+        let derived=match (a,b){
+            (Op::Mov(t,s),Op::Mov(d,u)) if t==u=>Some(Op::Mov(d,s)),
+            (Op::Mul(d,k),Op::Mul(e,l)) if d==e=>Some(Op::Mul(d,k.wrapping_mul(l))),
+            (Op::Imm(d,k),Op::Mul(e,l)) if d==e=>Some(Op::Imm(d,k.wrapping_mul(l))),
+            (Op::Mov(t,s),Op::Lea(d,b,i,k,c))=>Some(Op::Lea(d,if b==t{s}else{b},if i==t{s}else{i},k,c)),
+            _=>None
+        };
+        if let Some(o)=derived{
+            work+=1;
+            if o.bytes().len()<cost && downstream.map(|d|d.before(o))==target{candidate=Some(o);}
+        }
         'outer: for dst in 0..N{for src in 0..N{
+            if candidate.is_some(){break 'outer}
             for o in [Op::Mov(dst,src),Op::Add(dst,src),Op::Sub(dst,src)]{
                 if work>=budget{break 'outer}
                 work+=1;
@@ -314,4 +327,13 @@ fn multi_output_pair_fusion(){
  let c=RegionContract{live_out:[true,true,false,false,false],flags_live:false};
  let(q,w)=optimize_region(&p,c,1000).unwrap();
  assert_eq!(q.len(),2);assert!(w<=1000);
+}
+
+#[test]
+fn multi_output_constructive_product(){
+ let p=[Op::Mul(0,7),Op::Mul(0,11),Op::Mov(1,3)];
+ let c=RegionContract{live_out:[true,true,false,false,false],flags_live:false};
+ let(q,w)=optimize_region(&p,c,1000).unwrap();
+ assert_eq!(q.len(),2);assert!(w<=1000);
+ assert_eq!(q[0].bytes(),vec![0x6b,0xc0,77]);
 }
