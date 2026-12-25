@@ -43,3 +43,46 @@ mod tests{
     assert_eq!(optimize(&[Inst::Load{dst:N,base:0,offset:0}],RegionContract{live_out:[true;N],flags_live:false},0).unwrap_err(),RegionError::InvalidRegister);
  }
 }
+
+/// Explicit CFG with conservative block boundaries. Terminators are
+/// preserved verbatim, including conditional flag observations.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Terminator {Return,Jump(usize),Branch{yes:usize,no:usize}}
+#[derive(Clone,Debug)]
+pub struct Block {pub instructions:Vec<Inst>,pub terminator:Terminator}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum CfgError {InvalidTarget,Region(RegionError)}
+pub fn optimize_cfg(blocks:&[Block],exit:RegionContract,budget:usize)->Result<(Vec<Block>,usize),CfgError>{
+    for b in blocks{
+        match b.terminator{
+            Terminator::Jump(t) if t>=blocks.len()=>return Err(CfgError::InvalidTarget),
+            Terminator::Branch{yes,no} if yes>=blocks.len()||no>=blocks.len()=>return Err(CfgError::InvalidTarget),
+            _=>{}
+        }
+    }
+    let mut result=Vec::with_capacity(blocks.len());let mut work=0;
+    for b in blocks{
+        let contract=match b.terminator{
+            Terminator::Return=>exit,
+            _=>RegionContract{live_out:[true;N],flags_live:true}
+        };
+        let(q,w)=optimize(&b.instructions,contract,budget-work).map_err(CfgError::Region)?;
+        result.push(Block{instructions:q,terminator:b.terminator});work+=w;
+    }
+    Ok((result,work))
+}
+#[test]
+fn cfg_preserves_edges_and_return_contract(){
+ let blocks=[
+    Block{instructions:vec![Inst::Pure(Op::Add(0,3))],terminator:Terminator::Branch{yes:1,no:0}},
+    Block{instructions:vec![Inst::Pure(Op::Imm(2,42))],terminator:Terminator::Return}
+ ];
+ let(q,w)=optimize_cfg(&blocks,RegionContract{live_out:[true,false,false,false,false],flags_live:false},100).unwrap();
+ assert!(w<=100);assert_eq!(q[0].terminator,blocks[0].terminator);
+ assert_eq!(q[0].instructions.len(),1);assert!(q[1].instructions.is_empty());
+}
+#[test]
+fn cfg_rejects_bad_edges(){
+ let p=[Block{instructions:vec![],terminator:Terminator::Jump(1)}];
+ assert_eq!(optimize_cfg(&p,RegionContract{live_out:[true;N],flags_live:false},0).unwrap_err(),CfgError::InvalidTarget);
+}
