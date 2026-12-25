@@ -554,7 +554,7 @@ fn native_wide_routing_search(){
 #[test]
 fn native_ssa_immediates(){
  use psrs::wide::{Ssa,compile_ssa};
- for c in [0,1,127,128,255,0x7fffffff,0x80000000,0xffffffff,0xffffffff80000000,u64::MAX-127,u64::MAX]{
+ for c in [0,1,127,128,255,0x7fffffff,0x80000000,0xffffffff,0xffffffff80000000,1u64<<40,1u64<<63,u64::MAX-127,u64::MAX]{
   for op in 0..6{
    for reverse in [false,true]{
     let (a,b)=if reverse{(1,0)}else{(0,1)};
