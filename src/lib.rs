@@ -530,12 +530,13 @@ pub mod wide {
             if let Some((a,b))=v.operands(){if a>=i||b>=i{return Err(ProgramError::InvalidReference)}last[a]=i;last[b]=i;}
         }
         last[n-1]=n;
-        // Argument registers remain untouched. RAX and R10 are the
-        // allocatable registers; R11 is the evaluation scratch.
-        let mut loc=Vec::with_capacity(n);let mut owners=[None;2];let mut slots:Vec<usize>=Vec::new();
+        // Reclaim argument registers after their final ABI read. R11 is scratch.
+        let regs=[0u8,10,7,6,2,1,8,9];
+        let mut arg_last=[None;6];for (i,v) in program.iter().enumerate(){if let Ssa::Arg(a)=*v{arg_last[a as usize]=Some(i);}}
+        let mut loc=Vec::with_capacity(n);let mut owners=[None;8];let mut slots:Vec<usize>=Vec::new();
         for i in 0..n{
             for owner in &mut owners{if owner.is_some_and(|j:usize|last[j]<i){*owner=None;}}
-            if let Some(r)=owners.iter().position(Option::is_none){owners[r]=Some(i);loc.push(Location::Reg([0,10][r]));}
+            if let Some(r)=owners.iter().enumerate().position(|(r,o)|o.is_none()&&(r<2||arg_last[r-2].is_none_or(|j|j<=i))){owners[r]=Some(i);loc.push(Location::Reg(regs[r]));}
             else{
                 let slot=if let Some(k)=slots.iter().position(|&j|last[j]<i){slots[k]=i;k}else{slots.push(i);slots.len()-1};
                 if slot>i32::MAX as usize/8-1{return Err(ProgramError::InvalidReference)}
@@ -549,20 +550,21 @@ pub mod wide {
         fn load(p:&mut Vec<u8>,dst:u8,l:Location){match l{Location::Reg(r)=>mov(p,dst,r),Location::Stack(d)=>{p.extend([0x48|((dst>>3)<<2),0x8b,(if d==0{0x04}else if d<=127{0x44}else{0x84})|((dst&7)<<3),0x24]);if d!=0{if d<=127{p.push(d as u8)}else{p.extend(d.to_le_bytes())}}}}}
         fn save(p:&mut Vec<u8>,l:Location,src:u8){match l{Location::Reg(r)=>mov(p,r,src),Location::Stack(d)=>{p.extend([0x48|((src>>3)<<2),0x89,(if d==0{0x04}else if d<=127{0x44}else{0x84})|((src&7)<<3),0x24]);if d!=0{if d<=127{p.push(d as u8)}else{p.extend(d.to_le_bytes())}}}}}
         for (i,&v) in program.iter().enumerate(){
+            let dst=match loc[i]{Location::Reg(r)=>r,Location::Stack(_)=>11};
             match v{
-                Ssa::Arg(a)=>mov(&mut p,11,[7,6,2,1,8,9][a as usize]),
-                Ssa::Const(c)=>{p.extend([0x49,0xbb]);p.extend(c.to_le_bytes());}
+                Ssa::Arg(a)=>mov(&mut p,dst,[7,6,2,1,8,9][a as usize]),
+                Ssa::Const(c)=>{if c<=u32::MAX as u64{if dst>=8{p.push(0x41)}p.push(0xb8|(dst&7));p.extend((c as u32).to_le_bytes());}else{p.extend([0x48|(dst>>3),0xb8|(dst&7)]);p.extend(c.to_le_bytes());}}
                 _=>{
-                    let (a,b)=v.operands().unwrap();load(&mut p,11,loc[a]);
+                    let (a,b)=v.operands().unwrap();load(&mut p,dst,loc[a]);
                     let op=match v{Ssa::Add(..)=>0x03,Ssa::Sub(..)=>0x2b,Ssa::And(..)=>0x23,Ssa::Or(..)=>0x0b,Ssa::Xor(..)=>0x33,Ssa::Mul(..)=>0xaf,_=>unreachable!()};
                     let mul=matches!(v,Ssa::Mul(..));
                     match loc[b]{
-                        Location::Reg(r)=>{p.push(0x4c|(r>>3));if mul{p.push(0x0f)}p.extend([op,0xd8|(r&7)]);}
-                        Location::Stack(d)=>{p.push(0x4c);if mul{p.push(0x0f)}p.extend([op,0x9c,0x24]);p.extend(d.to_le_bytes());}
+                        Location::Reg(r)=>{p.push(0x48|((dst>>3)<<2)|(r>>3));if mul{p.push(0x0f)}p.extend([op,0xc0|((dst&7)<<3)|(r&7)]);}
+                        Location::Stack(d)=>{p.push(0x48|((dst>>3)<<2));if mul{p.push(0x0f)}p.extend([op,(if d==0{0x04}else if d<=127{0x44}else{0x84})|((dst&7)<<3),0x24]);if d!=0{if d<=127{p.push(d as u8)}else{p.extend(d.to_le_bytes())}}}
                     }
                 }
             }
-            save(&mut p,loc[i],11);
+            save(&mut p,loc[i],dst);
         }
         load(&mut p,0,loc[n-1]);
         if frame!=0{if frame<=127{p.extend([0x48,0x83,0xc4,frame as u8]);}else{p.extend([0x48,0x81,0xc4]);p.extend(frame.to_le_bytes());}}
