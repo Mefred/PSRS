@@ -162,24 +162,44 @@ pub mod wide {
         }
         p
     }
-    /// Bounded one-suffix residual search. Each attempted suffix costs one
+    /// Bounded depth-three residual search. Each attempted suffix costs one
     /// transition; direct lowering is always available. Flags are dead.
     pub fn compile(f:Affine,budget:usize)->(Vec<u8>,usize){
         let mut best=direct(f);let mut work=0;
-        let mut ops=vec![Op::Neg,Op::Not];
-        for k in 1..64{ops.push(Op::Shift(k));}
-        for k in [3,5,7,9,11,13,17,23,31,63,127,-3,-5,-7]{ops.push(Op::Mul(k));}
-        for k in [-128,-1,1,127]{ops.push(Op::Add(k));}
-        for o in ops.into_iter().take(budget){
-            work+=1;let step=o.affine();
-            let Some(a)=preimage(64,step.a,f.a) else{continue};
-            let Some(b)=preimage(64,step.a,f.b.wrapping_sub(step.b)) else{continue};
-            let g=Affine{a:a.base,b:b.base};
-            assert_eq!(step.a.wrapping_mul(g.a),f.a);
-            assert_eq!(step.a.wrapping_mul(g.b).wrapping_add(step.b),f.b);
-            let mut p=direct(g);p.extend(o.bytes());
-            if p.len()<best.len(){best=p;}
+        // Constructive suffixes first: derive shifts and odd factors
+        // from the target instead of enumerating irrelevant shifts.
+        fn suffixes(f:Affine)->Vec<Op>{
+            let mut ops=Vec::new();
+            let shift=(f.a|f.b).trailing_zeros().min(63);
+            for k in (1..=shift).rev(){ops.push(Op::Shift(k as u8));}
+            ops.extend([Op::Neg,Op::Not]);
+            for k in [3,5,7,9,11,13,17,23,31,63,127,-3,-5,-7]{ops.push(Op::Mul(k));}
+            if let Ok(k)=i32::try_from(f.b as i64){if k!=0{ops.push(Op::Add(k));}}
+            for k in [-128,-1,1,127]{ops.push(Op::Add(k));}
+            ops
         }
+        fn search(f:Affine,tail:&[u8],depth:u8,budget:usize,work:&mut usize,best:&mut Vec<u8>){
+            if depth==0||tail.len()+2>=best.len(){return}
+            for o in suffixes(f){
+                if *work>=budget{return}
+                *work+=1;
+                let step=o.affine();
+                let Some(a)=preimage(64,step.a,f.a) else{continue};
+                let Some(b)=preimage(64,step.a,f.b.wrapping_sub(step.b)) else{continue};
+                let g=Affine{a:a.base,b:b.base};
+                if g==f{continue}
+                assert_eq!(step.a.wrapping_mul(g.a),f.a);
+                assert_eq!(step.a.wrapping_mul(g.b).wrapping_add(step.b),f.b);
+                let mut suffix=o.bytes();suffix.extend(tail);
+                if suffix.len()+2>=best.len(){continue}
+                let mut p=direct(g);p.extend(&suffix);
+                if p.len()<best.len(){*best=p;}
+                // Restrict deeper exploration to residuals that reduce
+                // direct encoding cost; no unbounded search.
+                if direct(g).len()<direct(f).len(){search(g,&suffix,depth-1,budget,work,best);}
+            }
+        }
+        search(f,&[],3,budget,&mut work,&mut best);
         best.push(0xc3);(best,work)
     }
     #[test]
