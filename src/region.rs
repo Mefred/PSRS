@@ -8,24 +8,72 @@ pub enum Inst {
     Store {src:usize,base:usize,offset:i32},
     Fence,
 }
-/// Preserve the prefix through the final opaque effect, then optimize
-/// the low-32-bit suffix. Live-out registers describe low 32 bits only.
+fn validate_inst(i:Inst)->Result<(),RegionError>{
+    match i{
+        Inst::Pure(o)=>o.validate(),
+        Inst::Load{dst,base,..} if dst>=N||base>=N=>Err(RegionError::InvalidRegister),
+        Inst::Store{src,base,..} if src>=N||base>=N=>Err(RegionError::InvalidRegister),
+        _=>Ok(())
+    }
+}
+// Backward transfer for low and high halves, and observable flags.
+// Memory effects are never removed, even if their result is dead.
+fn transfer(i:Inst,low:&mut [bool;N],high:&mut [bool;N],flags:&mut bool)->bool{
+    match i{
+        Inst::Fence=>true,
+        Inst::Load{dst,base,..}=>{
+            low[dst]=false;high[dst]=false;low[base]=true;high[base]=true;true
+        }
+        Inst::Store{src,base,..}=>{low[src]=true;low[base]=true;high[base]=true;true}
+        Inst::Pure(o)=>{
+            let (d,writes)=match o{
+                Op::Mov(d,_)|Op::Imm(d,_)|Op::Lea(d,..)=>(d,false),
+                Op::Add(d,_)|Op::Sub(d,_)|Op::Mul(d,_)=>(d,true),
+            };
+            let need_value=low[d];let need_flags=writes&&*flags;
+            if !need_value&&!high[d]&&!need_flags{return false}
+            low[d]=false;high[d]=false;
+            // Keep all flag writers when flags are live: IMUL leaves
+            // some flags undefined, so do not assume a full flag kill.
+            if need_value||need_flags{
+                match o{
+                    Op::Mov(_,s)=>low[s]=true,
+                    Op::Imm(..)=>{},
+                    Op::Lea(_,b,i,..)=>{low[b]=true;low[i]=true;}
+                    Op::Add(_,s)|Op::Sub(_,s)=>{low[d]=true;low[s]=true;}
+                    Op::Mul(..)=>low[d]=true,
+                }
+            }
+            // Even a high-only live result needs no low inputs, but
+            // the retained instruction still reads them. Conservatively
+            // preserve those inputs if flags may be observed.
+            true
+        }
+    }
+}
+/// Eliminate dead writes with full-width address liveness, then synthesize
+/// the final pure suffix. Live-out registers describe low 32 bits only.
 pub fn optimize(p:&[Inst],contract:RegionContract,budget:usize)->Result<(Vec<Inst>,usize),RegionError>{
-    // Register algebra models low 32 bits, but addresses consume full
-    // 64-bit registers. Preserve the prefix through the last memory effect
-    // verbatim until upper-bit semantics are represented explicitly.
-    let prefix=p.iter().rposition(|i|!matches!(i,Inst::Pure(_))).map_or(0,|i|i+1);
-    for &i in &p[..prefix]{match i{
-        Inst::Pure(o)=>o.validate()?,
-        Inst::Load{dst,base,..} if dst>=N||base>=N=>return Err(RegionError::InvalidRegister),
-        Inst::Store{src,base,..} if src>=N||base>=N=>return Err(RegionError::InvalidRegister),
-        _=>{}
-    }}
-    let mut out=p[..prefix].to_vec();
-    let pending:Vec<_>=p[prefix..].iter().map(|i|match *i{Inst::Pure(o)=>o,_=>unreachable!()}).collect();
+    // Full-width address liveness is separate from low-word liveness.
+    // A 32-bit write defines the entire register (zero extends).
+    for &i in p{validate_inst(i)?;}
+    let mut low=contract.live_out;
+    let mut high=[false;N];
+    let mut flags=contract.flags_live;
+    let mut kept=Vec::new();
+    for &i in p.iter().rev(){
+        if transfer(i,&mut low,&mut high,&mut flags){kept.push(i);}
+    }
+    kept.reverse();
+    // Synthesize only the final pure suffix: earlier dead writes have
+    // already been removed using full-width address dependencies.
+    let prefix=kept.iter().rposition(|i|!matches!(i,Inst::Pure(_))).map_or(0,|i|i+1);
+    let mut out=kept[..prefix].to_vec();
+    let pending:Vec<_>=kept[prefix..].iter().map(|i|match *i{Inst::Pure(o)=>o,_=>unreachable!()}).collect();
     let(q,work)=register::optimize_region(&pending,contract,budget)?;
     out.extend(q.into_iter().map(Inst::Pure));
     Ok((out,work))
+
 }
 #[cfg(test)]
 mod tests{
@@ -393,4 +441,11 @@ fn preserves_cross_block_address_zero_extension(){
  let c=RegionContract{live_out:[true,false,false,false,false],flags_live:false};
  let(q,_)=optimize_function(&p,c,100).unwrap();
  assert!(matches!(q[0].instructions[0],Inst::Pure(Op::Mov(4,4))));
+}
+
+#[test]
+fn removes_dead_write_before_memory(){
+ let p=[Inst::Pure(Op::Imm(2,99)),Inst::Pure(Op::Mov(4,4)),Inst::Load{dst:0,base:4,offset:0}];
+ let(q,_)=optimize(&p,RegionContract{live_out:[true,false,false,false,false],flags_live:false},100).unwrap();
+ assert_eq!(q.len(),2);assert!(matches!(q[0],Inst::Pure(Op::Mov(4,4))));
 }
