@@ -193,3 +193,40 @@ mod dynamic_operand_tests {
  use super::*;
  #[test]fn derive_product(){let p=[Op::Mul(0,7),Op::Mul(0,11)];let(q,w)=synth(&p,100);assert!(w<=100);assert_eq!(q.iter().flat_map(|o|o.bytes()).collect::<Vec<_>>(),vec![0x6b,0xc0,77]);}
 }
+
+#[cfg(test)]
+mod oracle_tests {
+    use super::*;
+    #[test]
+    fn small_forward_oracle(){
+        let ops=[Op::Mov(0,3),Op::Mov(0,4),Op::Mov(1,3),Op::Mov(0,1),Op::Add(0,3),Op::Sub(0,4),Op::Mul(0,3),Op::Lea(0,3,4,1,0)];
+        // Independent forward symbolic execution: each register is an
+        // affine expression in the five entry registers.
+        fn forward(p:&[Op])->Demand{
+            let mut r:[Demand;N]=std::array::from_fn(|i|{let mut c=[0;N];c[i]=1;Demand{coeff:c,constant:0}});
+            fn combine(a:Demand,b:Demand,k:u32,c:u32)->Demand{
+                Demand{coeff:std::array::from_fn(|i|a.coeff[i].wrapping_add(b.coeff[i].wrapping_mul(k))),constant:a.constant.wrapping_add(b.constant.wrapping_mul(k)).wrapping_add(c)}
+            }
+            let zero=Demand{coeff:[0;N],constant:0};
+            for &o in p{match o{
+                Op::Mov(d,s)=>r[d]=r[s],
+                Op::Add(d,s)=>r[d]=combine(r[d],r[s],1,0),
+                Op::Sub(d,s)=>r[d]=combine(r[d],r[s],u32::MAX,0),
+                Op::Mul(d,k)=>r[d]=combine(zero,r[d],k,0),
+                Op::Imm(d,v)=>r[d]=Demand{coeff:[0;N],constant:v},
+                Op::Lea(d,b,i,s,c)=>r[d]=combine(r[b],r[i],1<<s,c),
+            }}
+            r[0]
+        }
+        let mut oracle=std::collections::HashMap::new();
+        let mut record=|p:&[Op]|{let d=forward(p);let n=p.iter().map(|o|o.bytes().len()).sum::<usize>();oracle.entry(d).and_modify(|v:&mut usize|*v=(*v).min(n)).or_insert(n);};
+        record(&[]);
+        for &a in &ops{record(&[a]);for &b in &ops{record(&[a,b]);}}
+        for &a in &ops{for &b in &ops{
+            let p=[a,b];let d=forward(&p);
+            let(q,w)=synth(&p,20000);
+            assert!(w<=20000);assert_eq!(forward(&q),d);
+            assert!(q.iter().map(|o|o.bytes().len()).sum::<usize>()<=oracle[&d]);
+        }}
+    }
+}
