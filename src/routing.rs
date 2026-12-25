@@ -261,3 +261,6 @@ mod transfer_tests {
  use super::*;
  #[test]fn one_byte_transfer(){assert_eq!(compile(vec![],0),vec![0x97,0xc3]);}
 }
+
+ /// Constructive-only policy; callers can request residual search via compile.
+ pub fn compile_fast(baseline:Vec<Op>)->Vec<u8>{compile(baseline,0)}
