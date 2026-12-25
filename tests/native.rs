@@ -438,3 +438,33 @@ fn native_wide_routing(){
     }
  }
 }
+
+#[test]
+fn native_wide_mixed(){
+ use psrs::{Affine,wide::{Bit,compile_mixed}};
+ let mut seed=0x9e3779b97f4a7c15u64;
+ let mut next=||{seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);seed^(seed>>29)};
+ for i in 0..512{
+    let k=i%64;
+    let a=match i%4{0=>0,1=>1u64<<k,2=>u64::MAX,_=>next()};
+    let b=match i%4{1=>next()&(a-1),2=>u64::MAX,_=>next()};
+    let f=Affine{a,b};
+    let d:[Bit;64]=std::array::from_fn(|_|{let v=next();match v%5{0=>Bit::Any,1=>Bit::Zero,2=>Bit::One,_=>Bit::Input(((v>>8)%64) as u8,v&128!=0)}});
+    let (code,w)=compile_mixed(f,&d,100).unwrap();assert!(w<=100);
+    assert!(code.len()<4096);
+    unsafe{
+        let mem=mmap(std::ptr::null_mut(),4096,3,0x22,-1,0);assert_ne!(mem as isize,-1);
+        std::ptr::copy_nonoverlapping(code.as_ptr(),mem.cast::<u8>(),code.len());
+        assert_eq!(mprotect(mem,4096,5),0);
+        let run:extern "C" fn(u64)->u64=std::mem::transmute(mem);
+        for _ in 0..64{
+            let x=next();let y=run(x);let z=a.wrapping_mul(x).wrapping_add(b);
+            for (j,&bit) in d.iter().enumerate(){
+                let expected=match bit{Bit::Any=>continue,Bit::Zero=>false,Bit::One=>true,Bit::Input(n,inv)=>((z>>n)&1!=0)^inv};
+                assert_eq!((y>>j)&1!=0,expected);
+            }
+        }
+        assert_eq!(munmap(mem,4096),0);
+    }
+ }
+}
