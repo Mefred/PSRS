@@ -248,31 +248,46 @@ pub mod wide {
     /// Exact bit-routing demand. None denotes an unobserved output bit.
     #[derive(Clone,Copy,Debug,PartialEq,Eq)]
     pub enum Bit { Any, Zero, One, Input(u8,bool) }
-    /// Construct a rotate/mask realization when every observed input
-    /// bit agrees on a rotation. Returns None for unsupported routing.
+    /// Construct an exact realization of arbitrary bit routes using
+    /// disjoint rotation groups. Returns None for invalid input indices.
     pub fn compile_routing(demand:&[Bit;64])->Option<Vec<u8>>{
-        let mut rotation=None;
-        let mut keep=0u64;let mut flip=0u64;
+        // Partition independent bit routes by rotation. Each group
+        // occupies disjoint output bits, so OR combines them exactly.
+        let mut masks=[0u64;64];let mut flip=0u64;
         for (i,&bit) in demand.iter().enumerate(){
             match bit{
                 Bit::Any|Bit::Zero=>{},
                 Bit::One=>flip|=1u64<<i,
                 Bit::Input(j,invert)=>{
                     if j>=64{return None}
-                    let r=(i as u32+64-j as u32)%64;
-                    if rotation.is_some_and(|old|old!=r){return None}
-                    rotation=Some(r);keep|=1u64<<i;
+                    let r=(i+64-j as usize)%64;
+                    masks[r]|=1u64<<i;
                     if invert{flip|=1u64<<i;}
                 }
             }
         }
-        Some(compile_bits(rotation.unwrap_or(0),keep,flip))
+        let mut groups=masks.iter().enumerate().filter(|&(_,m)|*m!=0);
+        let Some((r,&m))=groups.next() else{return Some(compile_bits(0,0,flip))};
+        if groups.clone().next().is_none(){return Some(compile_bits(r as u32,m,flip))}
+        // RDX accumulates groups; RDI remains the original input.
+        let mut p=compile_bits(r as u32,m,flip&m);p.pop();
+        p.extend([0x48,0x89,0xc2]);
+        let mut covered=m;
+        for (r,&m) in groups{
+            let mut q=compile_bits(r as u32,m,flip&m);q.pop();p.extend(q);
+            p.extend([0x48,0x09,0xc2]);covered|=m;
+        }
+        let remaining=flip&!covered;
+        if remaining!=0{
+            p.extend(constant(remaining));p.extend([0x48,0x09,0xc2]);
+        }
+        p.extend([0x48,0x89,0xd0,0xc3]);Some(p)
     }
     #[test]
     fn routing_wide_demands(){
         let mut d=[Bit::Any;64];d[63]=Bit::Input(0,true);d[0]=Bit::One;
         assert_eq!(compile_routing(&d),Some(compile_bits(63,1<<63,(1<<63)|1)));
-        d[1]=Bit::Input(1,false);assert!(compile_routing(&d).is_none());
+        d[1]=Bit::Input(1,false);assert!(compile_routing(&d).is_some());
         d[1]=Bit::Input(64,false);assert!(compile_routing(&d).is_none());
     }
     /// Two independent full-width SysV arguments, RDI and RSI.
