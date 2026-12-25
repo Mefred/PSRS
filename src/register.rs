@@ -264,8 +264,31 @@ pub fn optimize_region(p:&[Op],c:RegionContract,budget:usize)->Result<(Vec<Op>,u
         if before!=demand{kept.push(o);demand=before;}
     }
     kept.reverse();
+    // Try replacing adjacent pairs by a single instruction, checking
+    // all downstream observations before accepting the replacement.
+    let mut work=0;
+    let mut i=kept.len();
+    while i>=2 && work<budget{
+        let end=i;
+        let downstream=kept[end..].iter().rev().fold(exit,|ds,&o|ds.map(|d|d.before(o)));
+        let a=kept[end-2];let b=kept[end-1];
+        let target=downstream.map(|d|d.before(b).before(a));
+        let cost=a.bytes().len()+b.bytes().len();
+        let mut candidate=None;
+        'outer: for dst in 0..N{for src in 0..N{
+            for o in [Op::Mov(dst,src),Op::Add(dst,src),Op::Sub(dst,src)]{
+                if work>=budget{break 'outer}
+                work+=1;
+                if o.bytes().len()<cost && downstream.map(|d|d.before(o))==target{
+                    candidate=Some(o);break 'outer
+                }
+            }
+        }}
+        if let Some(o)=candidate{kept.splice(end-2..end,[o]);}
+        i-=1;
+    }
     assert_eq!(kept.iter().rev().fold(exit,|ds,&o|ds.map(|d|d.before(o))),demand);
-    Ok((kept,0))
+    Ok((kept,work))
 }
 #[cfg(test)]
 mod region_contract_tests{
@@ -273,7 +296,7 @@ mod region_contract_tests{
  #[test]fn multiple_outputs(){
     let p=[Op::Mov(0,4),Op::Mov(1,3),Op::Imm(2,42)];
     let c=RegionContract{live_out:[true,true,false,false,false],flags_live:false};
-    let(q,w)=optimize_region(&p,c,100).unwrap();assert_eq!(q.len(),2);assert_eq!(w,0);
+    let(q,w)=optimize_region(&p,c,100).unwrap();assert_eq!(q.len(),2);assert!(w<=100);
     let exit=observations(c);
     assert_eq!(p.iter().rev().fold(exit,|ds,&o|ds.map(|d|d.before(o))),q.iter().rev().fold(exit,|ds,&o|ds.map(|d|d.before(o))));
  }
@@ -283,4 +306,12 @@ mod region_contract_tests{
     assert_eq!(optimize_region(&[Op::Lea(0,1,2,4,0)],c,0).unwrap_err(),RegionError::InvalidScale);
     assert_eq!(optimize_region(&[],RegionContract{flags_live:true,..c},0).unwrap_err(),RegionError::LiveFlags);
  }
+}
+
+#[test]
+fn multi_output_pair_fusion(){
+ let p=[Op::Mov(2,4),Op::Mov(0,2),Op::Mov(1,3)];
+ let c=RegionContract{live_out:[true,true,false,false,false],flags_live:false};
+ let(q,w)=optimize_region(&p,c,1000).unwrap();
+ assert_eq!(q.len(),2);assert!(w<=1000);
 }
