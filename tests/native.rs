@@ -527,3 +527,26 @@ fn native_general_ssa(){
     }
  }
 }
+
+#[test]
+fn native_wide_routing_search(){
+ use psrs::wide::{Bit,compile_routing,synth_routing};
+ for k in 1..64usize{
+    for kind in 0..4{
+        let d:[Bit;64]=std::array::from_fn(|i|{
+            let j=if kind&1==0{i.checked_sub(k)}else{(i+k<64).then_some(i+k)};
+            match j{None=>Bit::Zero,Some(j)=>Bit::Input((if kind&2==0{j}else{(7-j/8)*8+j%8}) as u8,false)}
+        });
+        let (code,w)=synth_routing(&d,400).unwrap();assert!(w<=400);
+        assert!(code.len()<=compile_routing(&d).unwrap().len());
+        unsafe{
+            let mem=mmap(std::ptr::null_mut(),4096,3,0x22,-1,0);assert_ne!(mem as isize,-1);
+            std::ptr::copy_nonoverlapping(code.as_ptr(),mem.cast::<u8>(),code.len());
+            assert_eq!(mprotect(mem,4096,5),0);
+            let f:extern "C" fn(u64)->u64=std::mem::transmute(mem);
+            for i in 0..64{let x=1u64<<i;let z=if kind&2==0{x}else{x.swap_bytes()};let expected=if kind&1==0{z<<k}else{z>>k};assert_eq!(f(x),expected);}
+            assert_eq!(munmap(mem,4096),0);
+        }
+    }
+ }
+}
