@@ -570,6 +570,14 @@ pub mod wide {
         if frame!=0{if frame<=127{p.extend([0x48,0x83,0xc4,frame as u8]);}else{p.extend([0x48,0x81,0xc4]);p.extend(frame.to_le_bytes());}}
         p.push(0xc3);Ok(p)
     }
+    #[test]
+    fn ssa_register_reclamation(){
+        use Ssa::*;
+        let p=[Arg(0),Arg(1),Arg(2),Arg(3),Arg(4),Arg(5),Add(0,1),Add(2,3),Add(4,5),Add(6,7),Add(9,8)];
+        let bytes=compile_ssa(&p).unwrap();
+        assert!(!bytes.starts_with(&[0x48,0x83,0xec]));
+        assert!(!bytes.starts_with(&[0x48,0x81,0xec]));
+    }
     /// Canonicalize pure integer SSA before liveness analysis. Aliases
     /// retain the original value index; the final copy is represented
     /// as an addition of zero if the result aliases an earlier node.
