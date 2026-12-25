@@ -1,6 +1,6 @@
 //! Two-input affine semantics modulo 2^32, SysV EDI/ESI -> EAX.
 use crate::preimage;
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub struct Affine2 {pub x:u32,pub y:u32,pub c:u32}
 impl Affine2 {
     pub fn eval(self,x:u32,y:u32)->u32 {
@@ -66,7 +66,11 @@ pub fn synth(f:Affine2,budget:usize)->(Vec<u8>,usize){
     use crate::synthesis::OPS;
     let mut best=compile(f);
     let mut work=0;
-    fn visit(f:Affine2,w:u32,path:&mut Vec<crate::synthesis::Op>,used:usize,best:&mut Vec<u8>,work:&mut usize,budget:usize){
+    let mut seen=std::collections::HashMap::new();
+    fn visit(f:Affine2,w:u32,path:&mut Vec<crate::synthesis::Op>,used:usize,best:&mut Vec<u8>,work:&mut usize,budget:usize,seen:&mut std::collections::HashMap<(u32,Affine2),usize>){
+        if seen.get(&(w,f)).is_some_and(|&n|n<=used){return}
+        if seen.len()<4096{seen.insert((w,f),used);}
+        if used+3>=best.len(){return}
         let mut p=compile(f);p.pop();
         for &o in path.iter().rev(){p.extend(o.bytes());}
         p.push(0xc3);
@@ -79,10 +83,10 @@ pub fn synth(f:Affine2,budget:usize)->(Vec<u8>,usize){
             *work+=1;
             let a=o.affine();
             if let Some((nw,g))=f.residual(w,a.a as u32,a.b as u32){
-                path.push(o);visit(g,nw,path,n,best,work,budget);path.pop();
+                path.push(o);visit(g,nw,path,n,best,work,budget,seen);path.pop();
             }
         }
     }
-    visit(f,32,&mut Vec::new(),0,&mut best,&mut work,budget);
+    visit(f,32,&mut Vec::new(),0,&mut best,&mut work,budget,&mut seen);
     (best,work)
 }
