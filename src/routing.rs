@@ -211,6 +211,32 @@ pub fn compile(baseline:Vec<Op>,budget:usize)->Vec<u8>{
             if q.len()<bytes.len(){bytes=q;}
         }
     }
+    // Optional stack transfer is deliberately not used. Instead,
+    // fold constant outputs and recognize direct input identities.
+    if d.iter().all(|b|matches!(b,Bit::Zero|Bit::One)) {
+        let value=d.iter().enumerate().fold(0u32,|v,(i,b)|v|(((*b==Bit::One) as u32)<<i));
+        let mut q=if value==0 {vec![0x31,0xc0]} else {let mut q=vec![0xb8];q.extend(value.to_le_bytes());q};
+        if q.len()<bytes.len(){std::mem::swap(&mut q,&mut bytes);}
+    }
+    // A complemented masked input can be realized with AND followed
+    // by NOT, rather than a full-width XOR immediate.
+    for invert_all in [false,true] {
+        let mut mask=0u32;let mut valid=true;
+        for (i,b) in d.iter().enumerate(){
+            match *b {
+                Bit::Input(j,n) if j as usize==i && n==invert_all=>mask|=1u32<<i,
+                Bit::Zero if !invert_all=>{},
+                Bit::One if invert_all=>{},
+                _=>{valid=false;break}
+            }
+        }
+        if valid {
+            let mut q=vec![0x89,0xf8];
+            if mask!=u32::MAX {q.extend(Op::And(mask).bytes());}
+            if invert_all {q.extend(Op::Not.bytes());}
+            if q.len()<bytes.len(){bytes=q;}
+        }
+    }
     bytes.push(0xc3);bytes
 }
 #[cfg(test)]
