@@ -231,7 +231,7 @@ mod oracle_tests {
     }
 }
 
-/// Explicit region contract. Flags must be dead; every selected register
+/// Explicit region contract. Every selected register
 /// is preserved as an independent observable output.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct RegionContract {pub live_out:[bool;N],pub flags_live:bool}
@@ -251,10 +251,26 @@ fn observations(c:RegionContract)->[Demand;N]{
     std::array::from_fn(|i|{let mut coeff=[0;N];if c.live_out[i]{coeff[i]=1;}Demand{coeff,constant:0}})
 }
 /// Exact dead-write elimination for any subset of live registers.
-/// Reject unsupported flag contracts instead of silently changing flags.
+/// Live flags are preserved through conservative flag-writing barriers.
 pub fn optimize_region(p:&[Op],c:RegionContract,budget:usize)->Result<(Vec<Op>,usize),RegionError>{
     for &o in p{o.validate()?;}
-    if c.flags_live{return Err(RegionError::LiveFlags)}
+    if c.flags_live{
+        // Preserve every flag-writing instruction and its register inputs.
+        // Optimize only flag-neutral stretches, with all registers live at
+        // each barrier. This conservatively preserves even undefined flags.
+        let mut result=Vec::new();let mut start=0;let mut work=0;
+        for (i,&o) in p.iter().enumerate(){
+            if matches!(o,Op::Add(..)|Op::Sub(..)|Op::Mul(..)){
+                let(q,w)=optimize_region(&p[start..i],RegionContract{live_out:[true;N],flags_live:false},budget-work)?;
+                if q.iter().any(|o|matches!(o,Op::Add(..)|Op::Sub(..)|Op::Mul(..))){result.extend_from_slice(&p[start..i]);}else{result.extend(q);}
+                result.push(o);work+=w;start=i+1;
+            }
+        }
+        let(q,w)=optimize_region(&p[start..],RegionContract{flags_live:false,..c},budget-work)?;
+        if q.iter().any(|o|matches!(o,Op::Add(..)|Op::Sub(..)|Op::Mul(..))){result.extend_from_slice(&p[start..]);}else{result.extend(q);}
+        work+=w;
+        return Ok((result,work))
+    }
     if c.live_out==[true,false,false,false,false]{return Ok(synth(p,budget))}
     let exit=observations(c);
     let mut demand=exit;
@@ -317,7 +333,7 @@ mod region_contract_tests{
     let c=RegionContract{live_out:[true;N],flags_live:false};
     assert_eq!(optimize_region(&[Op::Mov(N,0)],c,0).unwrap_err(),RegionError::InvalidRegister);
     assert_eq!(optimize_region(&[Op::Lea(0,1,2,4,0)],c,0).unwrap_err(),RegionError::InvalidScale);
-    assert_eq!(optimize_region(&[],RegionContract{flags_live:true,..c},0).unwrap_err(),RegionError::LiveFlags);
+    assert!(optimize_region(&[],RegionContract{flags_live:true,..c},0).unwrap().0.is_empty());
  }
 }
 
@@ -336,4 +352,13 @@ fn multi_output_constructive_product(){
  let(q,w)=optimize_region(&p,c,1000).unwrap();
  assert_eq!(q.len(),2);assert!(w<=1000);
  assert_eq!(q[0].bytes(),vec![0x6b,0xc0,77]);
+}
+
+#[test]
+fn live_flags_preserve_writers(){
+ let p=[Op::Mov(0,4),Op::Add(0,3),Op::Imm(2,42),Op::Mov(1,0)];
+ let c=RegionContract{live_out:[true,true,false,false,false],flags_live:true};
+ let(q,w)=optimize_region(&p,c,1000).unwrap();
+ assert!(w<=1000);assert_eq!(q.len(),3);
+ assert_eq!(q[1].bytes(),p[1].bytes());
 }
