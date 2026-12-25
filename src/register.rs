@@ -99,3 +99,46 @@ mod encoding_tests{
         assert_eq!(q.iter().flat_map(|o|o.bytes()).collect::<Vec<_>>(),vec![0x89,0xf8,0x01,0xf0]);
     }
 }
+
+/// Optimize a pure straight-line region with EAX as its only live output.
+/// Search backward from the output observation to the original entry
+/// observation, preserving all five possible incoming register values.
+pub fn synth(p:&[Op],budget:usize)->(Vec<Op>,usize){
+    let exit=Demand{coeff:[1,0,0,0,0],constant:0};
+    let target=p.iter().rev().fold(exit,|d,&o|d.before(o));
+    let mut best=eliminate_dead(p);
+    let mut best_cost=best.iter().map(|o|o.bytes().len()).sum::<usize>();
+    let mut grammar=Vec::new();
+    for d in 0..N {for s in 0..N {
+        if d!=s {grammar.push(Op::Mov(d,s));}
+        grammar.push(Op::Add(d,s));grammar.push(Op::Sub(d,s));
+        for scale in 0..4 {grammar.push(Op::Lea(d,d,s,scale,0));}
+    }}
+    grammar.extend_from_slice(p);
+    let grammar:Vec<_>=grammar.into_iter().map(|o|(o,o.bytes().len())).collect();
+    let mut work=0;
+    fn visit(d:Demand,target:Demand,g:&[(Op,usize)],path:&mut Vec<Op>,used:usize,best:&mut Vec<Op>,cost:&mut usize,work:&mut usize,budget:usize){
+        if d==target {if used<*cost {*cost=used;*best=path.iter().rev().copied().collect();}return}
+        for &(o,n) in g {
+            if used+n>=*cost {continue}
+            if *work>=budget{return}
+            *work+=1;
+            let q=d.before(o);
+            if q==d{continue}
+            path.push(o);visit(q,target,g,path,used+n,best,cost,work,budget);path.pop();
+        }
+    }
+    visit(exit,target,&grammar,&mut Vec::new(),0,&mut best,&mut best_cost,&mut work,budget);
+    assert_eq!(best.iter().rev().fold(exit,|d,&o|d.before(o)),target);
+    (best,work)
+}
+#[cfg(test)]
+mod search_tests{
+    use super::*;
+    #[test]fn redundant_register_transfer(){
+        let p=[Op::Mov(1,4),Op::Mov(0,1)];
+        let (q,w)=synth(&p,10000);
+        assert!(w<=10000);
+        assert_eq!(q.iter().flat_map(|o|o.bytes()).collect::<Vec<_>>(),vec![0x89,0xf8]);
+    }
+}
