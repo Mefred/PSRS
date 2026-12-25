@@ -337,6 +337,36 @@ pub mod wide {
         let mut step=id;step[1]=step[0];
         assert!(routing_residual(&id,&step).is_none());
     }
+    /// Bounded backward routing synthesis. The generic constructive
+    /// realization is the incumbent; suffixes preserve the full demand.
+    pub fn synth_routing(demand:&[Bit;64],budget:usize)->Option<(Vec<u8>,usize)>{
+        let mut best=compile_routing(demand)?;let mut work=0;
+        let mut candidates:Vec<([Bit;64],Vec<u8>)>=Vec::new();
+        candidates.push((std::array::from_fn(|i|Bit::Input(i as u8,true)),vec![0x48,0xf7,0xd0]));
+        candidates.push((std::array::from_fn(|i|Bit::Input(((7-i/8)*8+i%8) as u8,false)),vec![0x48,0x0f,0xc8]));
+        for k in 1..64usize{
+            let map=std::array::from_fn(|i|Bit::Input(((i+64-k)%64) as u8,false));
+            let (m,r)=if k<=32{(0xc0,k)}else{(0xc8,64-k)};
+            let bytes=if r==1{vec![0x48,0xd1,m]}else{vec![0x48,0xc1,m,r as u8]};
+            candidates.push((map,bytes));
+        }
+        for (map,bytes) in candidates.into_iter().take(budget){
+            work+=1;
+            let Some(res)=routing_residual(demand,&map) else{continue};
+            let actual=compose_routing(&map,&res)?;
+            assert!(actual.iter().zip(demand).all(|(a,d)|*d==Bit::Any||a==d));
+            let mut p=compile_routing(&res)?;p.pop();p.extend(bytes);p.push(0xc3);
+            if p.len()<best.len(){best=p;}
+        }
+        Some((best,work))
+    }
+    #[test]
+    fn wide_routing_synthesis(){
+        let d=std::array::from_fn(|i|Bit::Input(((7-i/8)*8+i%8) as u8,true));
+        let (p,w)=synth_routing(&d,2).unwrap();
+        assert_eq!(p.len(),10);assert_eq!(w,2);
+        assert!(p.len()<=compile_routing(&d).unwrap().len());
+    }
     /// Two independent full-width SysV arguments, RDI and RSI.
     #[derive(Clone,Copy,Debug,PartialEq,Eq)]
     pub struct Affine2 {pub x:u64,pub y:u64,pub c:u64}
