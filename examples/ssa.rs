@@ -11,17 +11,18 @@ fn program(family:usize,seed:u64)->Vec<Ssa>{
  }p
 }
 fn main(){
- println!("family,budget,functions,baseline_bytes,optimized_bytes,transitions,median_ms");
+ println!("family,budget,functions,baseline_bytes,optimized_bytes,transitions,baseline_median_ms,median_ms");
  for (family,name) in ["affine_chain","nonlinear_chain","mixed_dag","register_pressure"].iter().enumerate(){
   let inputs:Vec<_>=(0..512).map(|i|program(family,i+1)).collect();
   let baseline:usize=inputs.iter().map(|p|compile_ssa(p).unwrap().len()).sum();
+  let mut base_times=Vec::new();for _ in 0..5{let start=Instant::now();for p in &inputs{std::hint::black_box(compile_ssa(std::hint::black_box(p)).unwrap());}base_times.push(start.elapsed().as_secs_f64()*1000.0);}base_times.sort_by(f64::total_cmp);
   for budget in [0,10,100,1000]{
    let mut times=Vec::new();let mut size=0;let mut work=0;
    for _ in 0..5{let start=Instant::now();size=0;work=0;
     for p in &inputs{let o=optimize_ssa(std::hint::black_box(p),budget).unwrap();assert!(o.bytes.len()<=o.baseline_bytes);assert!(o.transitions<=budget);size+=o.bytes.len();work+=o.transitions;std::hint::black_box(o.bytes);}
     times.push(start.elapsed().as_secs_f64()*1000.0);
    }times.sort_by(f64::total_cmp);
-   println!("{name},{budget},{},{baseline},{size},{work},{:.6}",inputs.len(),times[2]);
+   println!("{name},{budget},{},{baseline},{size},{work},{:.6},{:.6}",inputs.len(),base_times[2],times[2]);
   }
  }
 }
