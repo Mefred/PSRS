@@ -245,6 +245,36 @@ pub mod wide {
         assert_eq!(compile_bits(0,0,0),vec![0x31,0xc0,0xc3]);
         assert_eq!(compile_bits(63,u64::MAX,0),vec![0x48,0x89,0xf8,0x48,0xd1,0xc8,0xc3]);
     }
+    /// Exact bit-routing demand. None denotes an unobserved output bit.
+    #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+    pub enum Bit { Any, Zero, One, Input(u8,bool) }
+    /// Construct a rotate/mask realization when every observed input
+    /// bit agrees on a rotation. Returns None for unsupported routing.
+    pub fn compile_routing(demand:&[Bit;64])->Option<Vec<u8>>{
+        let mut rotation=None;
+        let mut keep=0u64;let mut flip=0u64;
+        for (i,&bit) in demand.iter().enumerate(){
+            match bit{
+                Bit::Any|Bit::Zero=>{},
+                Bit::One=>flip|=1u64<<i,
+                Bit::Input(j,invert)=>{
+                    if j>=64{return None}
+                    let r=(i as u32+64-j as u32)%64;
+                    if rotation.is_some_and(|old|old!=r){return None}
+                    rotation=Some(r);keep|=1u64<<i;
+                    if invert{flip|=1u64<<i;}
+                }
+            }
+        }
+        Some(compile_bits(rotation.unwrap_or(0),keep,flip))
+    }
+    #[test]
+    fn routing_wide_demands(){
+        let mut d=[Bit::Any;64];d[63]=Bit::Input(0,true);d[0]=Bit::One;
+        assert_eq!(compile_routing(&d),Some(compile_bits(63,1<<63,(1<<63)|1)));
+        d[1]=Bit::Input(1,false);assert!(compile_routing(&d).is_none());
+        d[1]=Bit::Input(64,false);assert!(compile_routing(&d).is_none());
+    }
     /// Two independent full-width SysV arguments, RDI and RSI.
     #[derive(Clone,Copy,Debug,PartialEq,Eq)]
     pub struct Affine2 {pub x:u64,pub y:u64,pub c:u64}
