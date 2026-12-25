@@ -71,3 +71,5 @@ mod tests {
 }
 
 pub mod synthesis;
+
+pub mod routing;
