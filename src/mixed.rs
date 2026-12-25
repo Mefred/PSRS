@@ -135,3 +135,25 @@ mod independent_tests {
         }}
     }
 }
+
+/// Emit a native function from a verified mixed-domain demand.
+/// For partial demands, only the demanded output bits are specified.
+pub fn compile(demand:Demand,baseline:Vec<Op>,budget:usize)->Option<Vec<u8>> {
+    let s=synth(demand,baseline,budget)?;
+    let mut code=vec![0x89,0xf8];
+    for op in s.best {code.extend(op.bytes());}
+    code.push(0xc3);
+    if let Demand::Affine(32,f)=demand {
+        let candidate=crate::abi::compile(f,budget);
+        if candidate.len()<code.len(){code=candidate;}
+    }
+    if let Demand::Routing(d)=demand {
+        if let Some(p)=r::derive(&d){
+            let mut candidate=vec![0x89,0xf8];
+            for op in p {candidate.extend(op.bytes());}
+            candidate.push(0xc3);
+            if candidate.len()<code.len(){code=candidate;}
+        }
+    }
+    Some(code)
+}
