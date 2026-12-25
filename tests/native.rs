@@ -237,3 +237,55 @@ fn native_modular_residuals(){
   }
  }
 }
+
+#[test]
+fn native_cfg_memory_and_branches(){
+ use psrs::region::{self,Block,Inst,Terminator};
+ use psrs::register::{Op,RegionContract};
+ // SysV: RDI pointer, ESI selector. Branch on zero after subtraction.
+ for offset in [0,4,124,128,256]{
+    let p=[
+        Block{instructions:vec![Inst::Pure(Op::Mov(0,3)),Inst::Pure(Op::Sub(0,3)),Inst::Pure(Op::Add(0,3))],terminator:Terminator::Branch{yes:2,no:1}},
+        Block{instructions:vec![Inst::Load{dst:0,base:4,offset},Inst::Pure(Op::Add(0,3)),Inst::Store{src:0,base:4,offset}],terminator:Terminator::Return},
+        Block{instructions:vec![Inst::Load{dst:0,base:4,offset},Inst::Pure(Op::Imm(2,42))],terminator:Terminator::Return}
+    ];
+    let c=RegionContract{live_out:[true,false,false,false,false],flags_live:false};
+    for code in [region::emit(&p).unwrap(),region::compile_function(&p,c,1000).unwrap().bytes]{
+        unsafe{
+            let mem=mmap(std::ptr::null_mut(),4096,3,0x22,-1,0);assert_ne!(mem as isize,-1);
+            std::ptr::copy_nonoverlapping(code.as_ptr(),mem.cast::<u8>(),code.len());
+            assert_eq!(mprotect(mem,4096,5),0);
+            let f:extern "C" fn(*mut u32,u32)->u32=std::mem::transmute(mem);
+            for x in [0u32,1,127,128,u32::MAX,0x80000000]{
+                for v in [0u32,1,42,u32::MAX]{
+                    let mut data=[0u32;65];data[offset as usize/4]=v;
+                    let expected=v.wrapping_add(x);
+                    assert_eq!(f(data.as_mut_ptr(),x),expected);
+                    assert_eq!(data[offset as usize/4],expected);
+                }
+            }
+            assert_eq!(munmap(mem,4096),0);
+        }
+    }
+ }
+}
+#[test]
+fn native_cfg_countdown(){
+ use psrs::region::{self,Block,Inst,Terminator};
+ use psrs::register::{Op,RegionContract};
+ let p=[
+    Block{instructions:vec![Inst::Pure(Op::Mov(0,4)),Inst::Pure(Op::Imm(1,0)),Inst::Pure(Op::Add(0,1))],terminator:Terminator::Branch{yes:2,no:1}},
+    Block{instructions:vec![Inst::Pure(Op::Imm(1,1)),Inst::Pure(Op::Sub(0,1))],terminator:Terminator::Branch{yes:2,no:1}},
+    Block{instructions:vec![],terminator:Terminator::Return}
+ ];
+ let c=RegionContract{live_out:[true,false,false,false,false],flags_live:false};
+ let code=region::compile_function(&p,c,1000).unwrap().bytes;
+ unsafe{
+    let mem=mmap(std::ptr::null_mut(),4096,3,0x22,-1,0);assert_ne!(mem as isize,-1);
+    std::ptr::copy_nonoverlapping(code.as_ptr(),mem.cast::<u8>(),code.len());
+    assert_eq!(mprotect(mem,4096,5),0);
+    let f:extern "C" fn(u32)->u32=std::mem::transmute(mem);
+    for x in 0..128{assert_eq!(f(x),0);}
+    assert_eq!(munmap(mem,4096),0);
+ }
+}
