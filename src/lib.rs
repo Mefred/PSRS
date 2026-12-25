@@ -508,6 +508,66 @@ pub mod wide {
         assert_eq!(normalize_program(&[Add(0,0)]),Err(ProgramError::InvalidReference));
         assert_eq!(normalize_program(&[Arg(6)]),Err(ProgramError::InvalidArgument));
     }
+    /// General straight-line integer SSA, including non-affine operations.
+    /// Stack slots are allocated only for values with overlapping lifetimes
+    /// that cannot fit in the available caller-saved register set.
+    #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+    pub enum Ssa { Arg(u8), Const(u64), Add(usize,usize), Sub(usize,usize), Mul(usize,usize), And(usize,usize), Or(usize,usize), Xor(usize,usize) }
+    impl Ssa {
+        fn operands(self)->Option<(usize,usize)>{
+            match self{Self::Arg(_)|Self::Const(_)=>None,Self::Add(a,b)|Self::Sub(a,b)|Self::Mul(a,b)|Self::And(a,b)|Self::Or(a,b)|Self::Xor(a,b)=>Some((a,b))}
+        }
+    }
+    #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+    enum Location { Reg(u8), Stack(u32) }
+    /// Linear scan over SSA lifetimes. Arguments are copied from their
+    /// fixed ABI registers; R11 is reserved for lowering; RAX/R10 hold live values.
+    pub fn compile_ssa(program:&[Ssa])->Result<Vec<u8>,ProgramError>{
+        if program.is_empty(){return Err(ProgramError::Empty)}
+        let n=program.len();let mut last:Vec<usize>=(0..n).collect();
+        for (i,&v) in program.iter().enumerate(){
+            if let Ssa::Arg(a)=v{if a>=6{return Err(ProgramError::InvalidArgument)}}
+            if let Some((a,b))=v.operands(){if a>=i||b>=i{return Err(ProgramError::InvalidReference)}last[a]=i;last[b]=i;}
+        }
+        last[n-1]=n;
+        // Argument registers remain untouched. RAX and R10 are the
+        // allocatable registers; R11 is the evaluation scratch.
+        let mut loc=Vec::with_capacity(n);let mut owners=[None;2];let mut slots:Vec<usize>=Vec::new();
+        for i in 0..n{
+            for owner in &mut owners{if owner.is_some_and(|j:usize|last[j]<i){*owner=None;}}
+            if let Some(r)=owners.iter().position(Option::is_none){owners[r]=Some(i);loc.push(Location::Reg([0,10][r]));}
+            else{
+                let slot=if let Some(k)=slots.iter().position(|&j|last[j]<i){slots[k]=i;k}else{slots.push(i);slots.len()-1};
+                if slot>i32::MAX as usize/8-1{return Err(ProgramError::InvalidReference)}
+                loc.push(Location::Stack((slot*8) as u32));
+            }
+        }
+        let frame=(slots.len()*8) as u32;
+        let mut p=Vec::new();
+        if frame!=0{p.extend([0x48,0x81,0xec]);p.extend(frame.to_le_bytes());}
+        fn mov(p:&mut Vec<u8>,dst:u8,src:u8){if dst!=src{p.extend([0x48|((src>>3)<<2)|(dst>>3),0x89,0xc0|((src&7)<<3)|(dst&7)]);}}
+        fn load(p:&mut Vec<u8>,dst:u8,l:Location){match l{Location::Reg(r)=>mov(p,dst,r),Location::Stack(d)=>{p.extend([0x48|((dst>>3)<<2),0x8b,0x84|((dst&7)<<3),0x24]);p.extend(d.to_le_bytes());}}}
+        fn save(p:&mut Vec<u8>,l:Location,src:u8){match l{Location::Reg(r)=>mov(p,r,src),Location::Stack(d)=>{p.extend([0x48|((src>>3)<<2),0x89,0x84|((src&7)<<3),0x24]);p.extend(d.to_le_bytes());}}}
+        for (i,&v) in program.iter().enumerate(){
+            match v{
+                Ssa::Arg(a)=>mov(&mut p,11,[7,6,2,1,8,9][a as usize]),
+                Ssa::Const(c)=>{p.extend([0x49,0xbb]);p.extend(c.to_le_bytes());}
+                _=>{
+                    let (a,b)=v.operands().unwrap();load(&mut p,11,loc[a]);
+                    let op=match v{Ssa::Add(..)=>0x03,Ssa::Sub(..)=>0x2b,Ssa::And(..)=>0x23,Ssa::Or(..)=>0x0b,Ssa::Xor(..)=>0x33,Ssa::Mul(..)=>0xaf,_=>unreachable!()};
+                    let mul=matches!(v,Ssa::Mul(..));
+                    match loc[b]{
+                        Location::Reg(r)=>{p.push(0x4c|(r>>3));if mul{p.push(0x0f)}p.extend([op,0xd8|(r&7)]);}
+                        Location::Stack(d)=>{p.push(0x4c);if mul{p.push(0x0f)}p.extend([op,0x9c,0x24]);p.extend(d.to_le_bytes());}
+                    }
+                }
+            }
+            save(&mut p,loc[i],11);
+        }
+        load(&mut p,0,loc[n-1]);
+        if frame!=0{p.extend([0x48,0x81,0xc4]);p.extend(frame.to_le_bytes());}
+        p.push(0xc3);Ok(p)
+    }
     /// A typed compiler-facing expression for the supported full-width
     /// semantic domains. All operations wrap modulo 2^64.
     #[derive(Clone,Debug,PartialEq,Eq)]
