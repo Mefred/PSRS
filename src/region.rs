@@ -179,20 +179,21 @@ pub fn thread_jumps(blocks:&[Block])->Result<Vec<Block>,CfgError>{
     let mut q=compact_cfg(blocks)?;
     let n=q.len();
     let mut resolved=vec![None;n];
+    let mut visiting=vec![false;n];
     for start in 0..n{
         if resolved[start].is_some(){continue}
         let mut path=Vec::new();let mut cur=start;
         let target=loop{
             if let Some(t)=resolved[cur]{break t}
-            if path.contains(&cur){break cur}
+            if visiting[cur]{break cur}
             if !q[cur].instructions.is_empty(){break cur}
             match q[cur].terminator{
-                Terminator::Jump(t)=>{path.push(cur);cur=t;}
+                Terminator::Jump(t)=>{visiting[cur]=true;path.push(cur);cur=t;}
                 _=>break cur
             }
         };
         resolved[cur]=Some(target);
-        for i in path{resolved[i]=Some(target);}
+        for i in path{resolved[i]=Some(target);visiting[i]=false;}
     }
     for b in &mut q{
         let resolve=|t:usize|resolved[t].unwrap_or(t);
@@ -357,4 +358,11 @@ fn compile_function_removes_dead_code(){
  ];
  let c=compile_function(&p,RegionContract{live_out:[true,false,false,false,false],flags_live:false},100).unwrap();
  assert_eq!(c.bytes,vec![0x89,0xf8,0xc3]);assert_eq!(c.baseline_bytes,8);assert!(c.work<=100);
+}
+
+#[test]
+fn long_jump_chain(){
+ let mut p:Vec<_>=(0..10000).map(|i|Block{instructions:vec![],terminator:Terminator::Jump(i+1)}).collect();
+ p.push(Block{instructions:vec![],terminator:Terminator::Return});
+ let q=thread_jumps(&p).unwrap();assert_eq!(q.len(),2);
 }
