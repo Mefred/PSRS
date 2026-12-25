@@ -64,10 +64,11 @@ fn slot(k:(u32,u64,u64))->usize {
 // Fixed EAX input/output, low 1..32 bits demanded, flags dead.
 // This experimental grammar is deliberately finite.
 #[derive(Clone, Copy, Debug)]
-pub enum Op { Add(i8), Mul(i8), Shift(u8), Neg, Zero, Inc, Dec, Not, Lea3, Lea5, Lea9, AddWide(i32), MulWide(i32), Mov(u32) }
+pub enum Op { Add(i8), Mul(i8), Shift(u8), Neg, Zero, Inc, Dec, Not, Lea3, Lea5, Lea9, AddWide(i32), MulWide(i32), Mov(u32), LeaDisp(u8,i8) }
 impl Op {
     pub const fn affine(self) -> Affine {
         match self {
+            Self::LeaDisp(scale,d) => Affine{a:1+(1u64<<scale),b:d as i64 as u64},
             Self::Mov(v) => Affine{a:0,b:v as u64},
             Self::AddWide(d) => Affine{a:1,b:d as i64 as u64},
             Self::MulWide(s) => Affine{a:s as i64 as u64,b:0},
@@ -81,9 +82,10 @@ impl Op {
             Self::Lea3 => Affine{a:3,b:0}, Self::Lea5 => Affine{a:5,b:0}, Self::Lea9 => Affine{a:9,b:0},
         }
     }
-    pub const fn len(self) -> usize { match self { Self::Shift(1)|Self::Neg|Self::Zero|Self::Inc|Self::Dec|Self::Not => 2, Self::AddWide(_) | Self::Mov(_) => 5, Self::MulWide(_) => 6, _ => 3 } }
+    pub const fn len(self) -> usize { match self { Self::Shift(1)|Self::Neg|Self::Zero|Self::Inc|Self::Dec|Self::Not => 2, Self::LeaDisp(_,_) => 4, Self::AddWide(_) | Self::Mov(_) => 5, Self::MulWide(_) => 6, _ => 3 } }
     pub fn bytes(self) -> Vec<u8> {
         match self {
+            Self::LeaDisp(scale,d) => vec![0x8d,0x44,scale<<6,d as u8],
             Self::Mov(v) => {let mut b=vec![0xb8];b.extend(v.to_le_bytes());b},
             Self::AddWide(d) => {let mut b=vec![0x05];b.extend(d.to_le_bytes());b},
             Self::MulWide(d) => {let mut b=vec![0x69,0xc0];b.extend(d.to_le_bytes());b},
@@ -144,7 +146,7 @@ pub fn synth(w:u32,baseline:Vec<Op>,budget:usize)->Search {
 pub fn synth_with_memo(w:u32,baseline:Vec<Op>,budget:usize,memo:bool)->Search {
     assert!((1..=32).contains(&w));
     assert!(baseline.len() <= 32);
-    assert!(baseline.iter().all(|o| match o { Op::Shift(s) => (1..=31).contains(s), _ => true }));
+    assert!(baseline.iter().all(|o| match o { Op::Shift(s) => (1..=31).contains(s), Op::LeaDisp(s,_)=>*s<=3, _ => true }));
     let target=baseline.iter().fold(identity(w),|v,o|compose(o.affine(),v,w));
     let best_cost=cost(&baseline);
     let mut s=Search{left:budget,incomplete:false,best:baseline,transitions:0,rejected:0,visited:0,best_cost,seen:[None;MEMO_SLOTS],memo,dominated:0};
@@ -190,6 +192,12 @@ pub fn derive(w:u32,target:Affine)->Vec<Op> {
     if b!=0 {
         p.push(match b {1=>Op::Inc,-1=>Op::Dec,_=>if let Ok(b)=i8::try_from(b){Op::Add(b)}else{Op::AddWide(b)}});
     }
+    for scale in 0..=3 {
+        if let Ok(d)=i8::try_from(b) {
+            let op=Op::LeaDisp(scale,d);
+            if op.affine().project(w)==f && op.len()<cost(&p){p=vec![op];}
+        }
+    }
     if f.a==0 && cost(&p)>5 {p=vec![Op::Mov(f.b as u32)];}
     // NOT is a compact special case of -x-1.
     if f== (Affine{a:u64::MAX,b:u64::MAX}).project(w) && cost(&p)>2 {p=vec![Op::Not];}
@@ -233,7 +241,8 @@ pub fn lower_bound(w:u32,f:Affine)->usize {
     let signed=|v:u64| ((v << (64-w)) as i64 >> (64-w)) as i32;
     if (f.a==1 && i8::try_from(signed(f.b)).is_ok()) ||
        (f.b==0 && (i8::try_from(signed(f.a)).is_ok() || f.a.is_power_of_two() || [3,5,9].contains(&f.a))) {return 3}
-    // Four bytes can only be two two-byte instructions in this grammar.
+    if [2,3,5,9].iter().any(|&a| (a & ((1u64<<w)-1))==f.a) && i8::try_from(signed(f.b)).is_ok(){return 4}
+    // Remaining four-byte forms are two two-byte instructions.
     // If neither composition matches, five bytes is an admissible bound.
     let short=[Op::Zero,Op::Neg,Op::Inc,Op::Dec,Op::Not,Op::Shift(1)];
     for a in short {for b in short {
@@ -390,5 +399,21 @@ mod stronger_bound_tests {
         assert_eq!(lower_bound(32,Affine{a:0x12345678,b:0xabcdef01}),5);
         assert_eq!(lower_bound(32,Affine{a:2,b:1}),4);
         assert!(lower_bound(32,Op::Mov(0x12345678).affine())<=5);
+    }
+}
+
+#[cfg(test)]
+mod lea_disp_tests {
+    use super::*;
+    #[test]
+    fn fused_scaled_add() {
+        for scale in 0..=3 {for d in -128i16..=127 {
+            let op=Op::LeaDisp(scale,d as i8);
+            let f=op.affine().project(32);
+            assert!(cost(&derive(32,f))<=4);
+            assert!(lower_bound(32,f)<=4);
+            assert_eq!(op.bytes().len(),4);
+        }}
+        assert_eq!(derive(32,Affine{a:5,b:42})[0].bytes(),vec![0x8d,0x44,0x80,42]);
     }
 }
