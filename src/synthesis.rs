@@ -233,7 +233,13 @@ pub fn lower_bound(w:u32,f:Affine)->usize {
     let signed=|v:u64| ((v << (64-w)) as i64 >> (64-w)) as i32;
     if (f.a==1 && i8::try_from(signed(f.b)).is_ok()) ||
        (f.b==0 && (i8::try_from(signed(f.a)).is_ok() || f.a.is_power_of_two() || [3,5,9].contains(&f.a))) {return 3}
-    4
+    // Four bytes can only be two two-byte instructions in this grammar.
+    // If neither composition matches, five bytes is an admissible bound.
+    let short=[Op::Zero,Op::Neg,Op::Inc,Op::Dec,Op::Not,Op::Shift(1)];
+    for a in short {for b in short {
+        if compose(b.affine(),a.affine(),w)==f{return 4}
+    }}
+    5
 }
 
 /** Dynamic constructive completion at each residual state.
@@ -373,5 +379,16 @@ mod bound_tests {
             let f=compose(b.affine(),a.affine(),w);
             assert!(lower_bound(w,f)<=a.len()+b.len());
         }}}
+    }
+}
+
+#[cfg(test)]
+mod stronger_bound_tests {
+    use super::*;
+    #[test]
+    fn wide_bound() {
+        assert_eq!(lower_bound(32,Affine{a:0x12345678,b:0xabcdef01}),5);
+        assert_eq!(lower_bound(32,Affine{a:2,b:1}),4);
+        assert!(lower_bound(32,Op::Mov(0x12345678).affine())<=5);
     }
 }
