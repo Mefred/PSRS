@@ -1,0 +1,54 @@
+//! SysV x86-64: input EDI, output EAX, flags dead.
+use crate::{Affine,synthesis::{self,Op}};
+pub fn compile(target:Affine,budget:usize)->Vec<u8>{
+    let f=target.project(32);
+    let s=synthesis::synth_dynamic(32,f,budget);
+    let mut best=vec![0x89,0xf8];
+    for op in &s.best {best.extend(op.bytes());}
+    let mut consider=|p:Vec<u8>|{if p.len()<best.len(){best=p;}};
+    // Direct register transfer is unnecessary for constant materialization.
+    if f.a==0 {
+        let mut p=vec![0xb8];p.extend((f.b as u32).to_le_bytes());consider(p);
+        if f.b==0 {consider(vec![0x31,0xc0]);}
+    }
+    // Fuse argument transfer with the first multiplication.
+    if let Some((first,rest))=s.best.split_first(){
+        let p=match *first {
+            Op::Mul(k)=>Some(vec![0x6b,0xc7,k as u8]),
+            Op::MulWide(k)=>{let mut p=vec![0x69,0xc7];p.extend(k.to_le_bytes());Some(p)},
+            Op::Lea3=>Some(vec![0x8d,0x04,0x7f]),
+            Op::Lea5=>Some(vec![0x8d,0x04,0xbf]),
+            Op::Lea9=>Some(vec![0x8d,0x04,0xff]),
+            Op::LeaDisp(k,d)=>Some(vec![0x8d,0x44,(k<<6)|0x3f,d as u8]),
+            Op::Zero|Op::Mov(_)=>Some(first.bytes()),
+            _=>None
+        };
+        if let Some(mut p)=p {for op in rest {p.extend(op.bytes());}consider(p);}
+    }
+    // LEA with EDI as base; no separate move needed.
+    if f.a==1 {
+        let d=f.b as i32;
+        if let Ok(k)=i8::try_from(d){consider(vec![0x8d,0x47,k as u8]);}
+        else {let mut p=vec![0x8d,0x87];p.extend(d.to_le_bytes());consider(p);}
+    }
+    for k in 0..=3 {
+        if f.a==1+(1u64<<k) {
+            let sib=(k<<6)|0x3f;
+            if f.b==0 {consider(vec![0x8d,0x04,sib]);}
+            else if let Ok(d)=i8::try_from(f.b as i32){consider(vec![0x8d,0x44,sib,d as u8]);}
+            else {let mut p=vec![0x8d,0x84,sib];p.extend((f.b as u32).to_le_bytes());consider(p);}
+        }
+    }
+    best.push(0xc3);best
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn compact_entries(){
+        assert_eq!(compile(Affine{a:5,b:42},100),vec![0x8d,0x44,0xbf,42,0xc3]);
+        assert_eq!(compile(Affine{a:37,b:0},100),vec![0x6b,0xc7,37,0xc3]);
+        assert_eq!(compile(Affine{a:1,b:42},100),vec![0x8d,0x47,42,0xc3]);
+        assert_eq!(compile(Affine{a:0,b:0},100),vec![0x31,0xc0,0xc3]);
+    }
+}
