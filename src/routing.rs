@@ -144,3 +144,62 @@ mod synthesis_tests {
         for &op in OPS {assert_eq!(op.len(),op.bytes().len());}
     }
 }
+
+/// Construct a routing realization from a rotation or shift followed by
+/// independently derived inversion, clearing and setting masks.
+pub fn derive(demand:&Routing)->Option<Vec<Op>> {
+    let mut best:Option<Vec<Op>>=None;
+    for shift in 0..32u8 {
+        for op in [Op::Rol(shift),Op::Shl(shift),Op::Shr(shift)] {
+            let base=op.routing();
+            let mut xor=0u32;let mut and=u32::MAX;let mut or=0u32;
+            let mut valid=true;
+            for i in 0..32 {
+                let m=1u32<<i;
+                match demand[i] {
+                    Bit::Any=>{},
+                    Bit::Zero=>if base[i]!=Bit::Zero {and&=!m;},
+                    Bit::One=>if base[i]!=Bit::One {or|=m;},
+                    Bit::Input(j,n)=>match base[i] {
+                        Bit::Input(k,p) if j==k=>if n!=p {xor|=m;},
+                        _=>{valid=false;break}
+                    }
+                }
+            }
+            if !valid {continue}
+            let mut p=Vec::new();
+            if shift!=0 {p.push(op);}
+            if xor!=0 {p.push(if xor==u32::MAX {Op::Not}else{Op::Xor(xor)});}
+            if and!=u32::MAX {p.push(Op::And(and));}
+            if or!=0 {p.push(Op::Or(or));}
+            assert!(satisfies(&evaluate(&p),demand));
+            if best.as_ref().is_none_or(|b|cost(&p)<cost(b)){best=Some(p);}
+        }
+    }
+    best
+}
+/// Emit a complete SysV function for a routing sequence.
+pub fn compile(baseline:Vec<Op>,budget:usize)->Vec<u8>{
+    let d=evaluate(&baseline);
+    let mut p=synth(baseline,u32::MAX,budget).best;
+    if let Some(q)=derive(&d){if cost(&q)<cost(&p){p=q;}}
+    let mut bytes=vec![0x89,0xf8];
+    for op in p {bytes.extend(op.bytes());}
+    bytes.push(0xc3);bytes
+}
+#[cfg(test)]
+mod derived_routing_tests {
+    use super::*;
+    #[test]
+    fn arbitrary_masks_and_shifts(){
+        for n in 0..32 {for m in [0,1,0x12345678,0x80000000,u32::MAX] {
+            let p=vec![Op::Rol(n),Op::And(m),Op::Xor(!m)];
+            let d=evaluate(&p);
+            let q=derive(&d).unwrap();
+            assert!(satisfies(&evaluate(&q),&d));
+            assert!(cost(&q)<=cost(&p));
+        }}
+        let p=vec![Op::And(0x12345678),Op::And(0x00ffffff)];
+        assert_eq!(cost(&derive(&evaluate(&p)).unwrap()),5);
+    }
+}
