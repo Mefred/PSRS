@@ -362,3 +362,30 @@ fn native_wide_affine(){
     }
  }
 }
+
+#[test]
+fn native_wide_two_inputs(){
+ use psrs::wide::{Affine2,compile2};
+ let mut seed=0x123456789abcdef0u64;
+ let mut next=||{seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);seed};
+ for i in 0..1024{
+    let (a,b,c)=(next(),next(),next());
+    let k=(i%64) as u32;
+    let target=match i%4{
+        0=>Affine2{x:a,y:b,c},
+        1=>Affine2{x:a%127,y:b%127,c:c%127},
+        2=>Affine2{x:a<<k,y:b<<k,c:c<<k},
+        _=>Affine2{x:1,y:1<<(i%4),c:c%256},
+    };
+    let(code,w)=compile2(target,100);
+    assert!(w<=100);assert!(code.len()<=compile2(target,0).0.len());
+    unsafe{
+        let mem=mmap(std::ptr::null_mut(),4096,3,0x22,-1,0);assert_ne!(mem as isize,-1);
+        std::ptr::copy_nonoverlapping(code.as_ptr(),mem.cast::<u8>(),code.len());
+        assert_eq!(mprotect(mem,4096,5),0);
+        let f:extern "C" fn(u64,u64)->u64=std::mem::transmute(mem);
+        for _ in 0..64{let x=next();let y=next();assert_eq!(f(x,y),target.eval(x,y));}
+        assert_eq!(munmap(mem,4096),0);
+    }
+ }
+}
