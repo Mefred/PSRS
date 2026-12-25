@@ -230,3 +230,57 @@ mod oracle_tests {
         }}
     }
 }
+
+/// Explicit region contract. Flags must be dead; every selected register
+/// is preserved as an independent observable output.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct RegionContract {pub live_out:[bool;N],pub flags_live:bool}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum RegionError {InvalidRegister,InvalidScale,LiveFlags}
+impl Op {
+    pub fn validate(self)->Result<(),RegionError>{
+        let valid=match self{
+            Self::Mov(d,s)|Self::Add(d,s)|Self::Sub(d,s)=>d<N&&s<N,
+            Self::Mul(d,_)|Self::Imm(d,_)=>d<N,
+            Self::Lea(d,b,i,s,_)=>{if s>=4{return Err(RegionError::InvalidScale)}d<N&&b<N&&i<N}
+        };
+        if valid{Ok(())}else{Err(RegionError::InvalidRegister)}
+    }
+}
+fn observations(c:RegionContract)->[Demand;N]{
+    std::array::from_fn(|i|{let mut coeff=[0;N];if c.live_out[i]{coeff[i]=1;}Demand{coeff,constant:0}})
+}
+/// Exact dead-write elimination for any subset of live registers.
+/// Reject unsupported flag contracts instead of silently changing flags.
+pub fn optimize_region(p:&[Op],c:RegionContract,budget:usize)->Result<(Vec<Op>,usize),RegionError>{
+    for &o in p{o.validate()?;}
+    if c.flags_live{return Err(RegionError::LiveFlags)}
+    if c.live_out==[true,false,false,false,false]{return Ok(synth(p,budget))}
+    let exit=observations(c);
+    let mut demand=exit;
+    let mut kept=Vec::new();
+    for &o in p.iter().rev(){
+        let before=demand.map(|d|d.before(o));
+        if before!=demand{kept.push(o);demand=before;}
+    }
+    kept.reverse();
+    assert_eq!(kept.iter().rev().fold(exit,|ds,&o|ds.map(|d|d.before(o))),demand);
+    Ok((kept,0))
+}
+#[cfg(test)]
+mod region_contract_tests{
+ use super::*;
+ #[test]fn multiple_outputs(){
+    let p=[Op::Mov(0,4),Op::Mov(1,3),Op::Imm(2,42)];
+    let c=RegionContract{live_out:[true,true,false,false,false],flags_live:false};
+    let(q,w)=optimize_region(&p,c,100).unwrap();assert_eq!(q.len(),2);assert_eq!(w,0);
+    let exit=observations(c);
+    assert_eq!(p.iter().rev().fold(exit,|ds,&o|ds.map(|d|d.before(o))),q.iter().rev().fold(exit,|ds,&o|ds.map(|d|d.before(o))));
+ }
+ #[test]fn rejects_invalid_contracts(){
+    let c=RegionContract{live_out:[true;N],flags_live:false};
+    assert_eq!(optimize_region(&[Op::Mov(N,0)],c,0).unwrap_err(),RegionError::InvalidRegister);
+    assert_eq!(optimize_region(&[Op::Lea(0,1,2,4,0)],c,0).unwrap_err(),RegionError::InvalidScale);
+    assert_eq!(optimize_region(&[],RegionContract{flags_live:true,..c},0).unwrap_err(),RegionError::LiveFlags);
+ }
+}
