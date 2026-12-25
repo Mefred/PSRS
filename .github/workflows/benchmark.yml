@@ -40,3 +40,9 @@ jobs:
         with:
           name: psrs-ablation
           path: ablation.csv
+      - run: cargo run --release --example ssa > ssa.csv
+      - run: cat ssa.csv
+      - uses: actions/upload-artifact@v4
+        with:
+          name: psrs-ssa-comparison
+          path: ssa.csv
