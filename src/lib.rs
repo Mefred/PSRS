@@ -79,3 +79,5 @@ pub mod bridge;
 pub mod mixed;
 
 pub mod abi;
+
+pub mod multi;
