@@ -729,11 +729,51 @@ pub mod wide {
         }
         Some((arg.unwrap_or(0),*maps.last()?))
     }
+    /// Discover affine chains rooted at arbitrary SSA values, including
+    /// nonlinear operations. Rebuild only single-use chains so shared
+    /// intermediate values are never duplicated.
+    fn affine_subregions(p:&[Ssa])->Vec<Ssa>{
+        let mut uses=vec![0usize;p.len()];
+        for &v in p{if let Some((a,b))=v.operands(){uses[a]+=1;uses[b]+=1;}}
+        let mut out=Vec::new();let mut map=Vec::new();
+        let mut forms:Vec<Option<(usize,u64,u64)>>=Vec::new();
+        for (i,&v) in p.iter().enumerate(){
+            let c=|j:usize|if let Ssa::Const(c)=p[j]{Some(c)}else{None};
+            let step=match v{
+                Ssa::Add(a,b)=>c(b).map(|k|(a,1,k)).or_else(||c(a).map(|k|(b,1,k))),
+                Ssa::Sub(a,b)=>c(b).map(|k|(a,1,k.wrapping_neg())).or_else(||c(a).map(|k|(b,u64::MAX,k))),
+                Ssa::Mul(a,b)=>c(b).map(|k|(a,k,0)).or_else(||c(a).map(|k|(b,k,0))),
+                _=>None,
+            };
+            let form=step.map(|(j,a,b)|{
+                if uses[j]==1{if let Some((root,x,y))=forms[j]{return (root,a.wrapping_mul(x),a.wrapping_mul(y).wrapping_add(b))}}
+                (j,a,b)
+            });
+            forms.push(form);
+            if let Some((root,a,b))=form{
+                let mut r=map[root];
+                if a!=1{let k=out.len();out.push(Ssa::Const(a));out.push(Ssa::Mul(r,k));r=k+1;}
+                if b!=0{let k=out.len();out.push(Ssa::Const(b));out.push(Ssa::Add(r,k));r=k+1;}
+                map.push(r);
+            }else{
+                map.push(out.len());
+                out.push(match v{
+                    Ssa::Add(a,b)=>Ssa::Add(map[a],map[b]),Ssa::Sub(a,b)=>Ssa::Sub(map[a],map[b]),
+                    Ssa::Mul(a,b)=>Ssa::Mul(map[a],map[b]),Ssa::And(a,b)=>Ssa::And(map[a],map[b]),
+                    Ssa::Or(a,b)=>Ssa::Or(map[a],map[b]),Ssa::Xor(a,b)=>Ssa::Xor(map[a],map[b]),_=>v});
+            }
+            debug_assert_eq!(map.len(),i+1);
+        }
+        let r=*map.last().unwrap();
+        if r+1!=out.len(){let k=out.len();out.push(Ssa::Const(0));out.push(Ssa::Add(r,k));}
+        out
+    }
     /// Optimize general SSA through dead-value elimination and affine
     /// recognition. Unsupported nonlinear expressions retain native SSA lowering.
     pub fn optimize_ssa(program:&[Ssa],budget:usize)->Result<Compilation,ProgramError>{
         let baseline=compile_ssa(program)?;
-        let simplified=simplify_ssa(program);let program=&simplified[..];
+        let simplified=simplify_ssa(program);
+        let residual=simplify_ssa(&affine_subregions(&simplified));let program=&residual[..];
         let n=program.len();let mut live=vec![false;n];live[n-1]=true;
         for i in (0..n).rev(){if live[i]{if let Some((a,b))=program[i].operands(){live[a]=true;live[b]=true;}}}
         let mut remap=vec![0;n];let mut compact=Vec::new();
@@ -772,6 +812,13 @@ pub mod wide {
         let candidate=compile_program(&affine,budget)?;
         if candidate.bytes.len()<bytes.len(){bytes=candidate.bytes;}
         Ok(Compilation{bytes,baseline_bytes,transitions:candidate.transitions})
+    }
+    #[test]
+    fn nonlinear_affine_subregion(){
+        use Ssa::*;
+        let p=[Arg(0),Arg(1),Mul(0,1),Const(3),Mul(2,3),Const(5),Add(4,5),Const(7),Mul(6,7),Const(11),Add(8,9)];
+        let o=optimize_ssa(&p,100).unwrap();
+        assert!(o.bytes.len()<o.baseline_bytes);
     }
     #[test]
     fn routing_all_arguments(){
