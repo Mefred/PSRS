@@ -25,6 +25,20 @@ fn add(p:&mut Vec<u8>,c:u32){
     if let Ok(v)=i8::try_from(c as i32){p.extend([0x83,0xc0,v as u8]);}
     else{p.push(0x05);p.extend(c.to_le_bytes());}
 }
+fn term_len(k:u32)->usize{if k<=1{2}else if i8::try_from(k as i32).is_ok(){3}else{6}}
+fn add_len(c:u32)->usize{if c==0{0}else if i8::try_from(c as i32).is_ok(){3}else{5}}
+fn compile_len(f:Affine2)->usize{
+    let mut n=term_len(f.x)+add_len(f.c);
+    if f.y!=0{n+=2+if f.y==1{0}else{term_len(f.y)};}
+    for (a,b) in [(f.x,f.y),(f.y,f.x)]{
+        if matches!(b,1|2|4|8){
+            let disp=if f.c==0{0}else if i8::try_from(f.c as i32).is_ok(){1}else{4};
+            n=n.min(if a==1{0}else{term_len(a)}+3+disp);
+        }
+    }
+    if f.x==0{n=n.min(term_len(f.y)+add_len(f.c));}
+    n+1
+}
 pub fn compile(f:Affine2)->Vec<u8>{
     // General fallback: EAX = x*k, ESI = y*k, then add.
     let mut best=term(7,f.x);
@@ -88,10 +102,13 @@ pub fn synth(f:Affine2,budget:usize)->(Vec<u8>,usize){
         if seen.get(&(w,f)).is_some_and(|&n|n<=used){return}
         if seen.len()<4096{seen.insert((w,f),used);}
         if used+3>=best.len(){return}
-        let mut p=compile(f);p.pop();
-        for &o in path.iter().rev(){p.extend(o.bytes());}
-        p.push(0xc3);
-        if p.len()<best.len(){*best=p;}
+        if compile_len(f)+used<best.len(){
+            let mut p=compile(f);p.pop();
+            for &o in path.iter().rev(){p.extend(o.bytes());}
+            p.push(0xc3);
+            debug_assert_eq!(p.len(),compile_len(f)+used);
+            *best=p;
+        }
         if w==0{return}
         for &(o,shift,inverse,offset) in steps {
             let n=used+o.len();
@@ -119,6 +136,17 @@ mod specialized_tests{
       let f=Affine2{x,y,c};
       assert_eq!(specialized(f,w,shift,inv,a.b as u32),f.residual(w,k,a.b as u32));
     }}}
+   }
+  }
+ }
+}
+
+#[test]
+fn allocation_free_cost_matches_emission(){
+ for x in [0,1,2,3,4,8,37,127,128,u32::MAX,0xffffff80,0x12345678]{
+  for y in [0,1,2,3,4,8,37,127,128,u32::MAX,0xffffff80,0x12345678]{
+   for c in [0,1,127,128,u32::MAX,0xffffff80,0x12345678]{
+    let f=Affine2{x,y,c};assert_eq!(compile_len(f),compile(f).len());
    }
   }
  }
