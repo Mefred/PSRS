@@ -341,22 +341,46 @@ pub mod wide {
     /// realization is the incumbent; suffixes preserve the full demand.
     pub fn synth_routing(demand:&[Bit;64],budget:usize)->Option<(Vec<u8>,usize)>{
         let mut best=compile_routing(demand)?;let mut work=0;
-        let mut candidates:Vec<([Bit;64],Vec<u8>)>=Vec::new();
-        candidates.push((std::array::from_fn(|i|Bit::Input(i as u8,true)),vec![0x48,0xf7,0xd0]));
-        candidates.push((std::array::from_fn(|i|Bit::Input(((7-i/8)*8+i%8) as u8,false)),vec![0x48,0x0f,0xc8]));
-        for k in 1..64usize{
-            let map=std::array::from_fn(|i|Bit::Input(((i+64-k)%64) as u8,false));
-            let (m,r)=if k<=32{(0xc0,k)}else{(0xc8,64-k)};
+        if budget==0{return Some((best,0))}
+        fn candidate(i:usize)->([Bit;64],Vec<u8>){
+            if i==0{return (std::array::from_fn(|j|Bit::Input(j as u8,true)),vec![0x48,0xf7,0xd0])}
+            if i==1{return (std::array::from_fn(|j|Bit::Input(((7-j/8)*8+j%8) as u8,false)),vec![0x48,0x0f,0xc8])}
+            let kind=(i-2)/63;let k=(i-2)%63+1;
+            let map=std::array::from_fn(|j|match kind{
+                0=>Bit::Input(((j+64-k)%64) as u8,false),
+                1=>if j>=k{Bit::Input((j-k) as u8,false)}else{Bit::Zero},
+                _=>if j+k<64{Bit::Input((j+k) as u8,false)}else{Bit::Zero},
+            });
+            let (m,r)=match kind{0=>if k<=32{(0xc0,k)}else{(0xc8,64-k)},1=>(0xe0,k),_=>(0xe8,k)};
             let bytes=if r==1{vec![0x48,0xd1,m]}else{vec![0x48,0xc1,m,r as u8]};
-            candidates.push((map,bytes));
+            (map,bytes)
         }
-        for (map,bytes) in candidates.into_iter().take(budget){
-            work+=1;
+        // First examine all one-step candidates within budget. Only then
+        // deepen promising residuals, preserving shallow search coverage.
+        let mut frontier=Vec::new();
+        for i in 0..191{
+            if work==budget{break}work+=1;
+            let (map,bytes)=candidate(i);
             let Some(res)=routing_residual(demand,&map) else{continue};
             let actual=compose_routing(&map,&res)?;
             assert!(actual.iter().zip(demand).all(|(a,d)|*d==Bit::Any||a==d));
-            let mut p=compile_routing(&res)?;p.pop();p.extend(bytes);p.push(0xc3);
+            let mut p=compile_routing(&res)?;let cost=p.len();p.pop();p.extend(&bytes);p.push(0xc3);
             if p.len()<best.len(){best=p;}
+            if res!=*demand&&cost<best.len(){frontier.push((cost,res,bytes));}
+        }
+        frontier.sort_by_key(|x|x.0);
+        for (_,d,tail) in frontier{
+            if work==budget{break}
+            if tail.len()+4>=best.len(){continue}
+            for i in 0..191{
+                if work==budget{break}work+=1;
+                let (map,bytes)=candidate(i);
+                let Some(res)=routing_residual(&d,&map) else{continue};
+                let actual=compose_routing(&map,&res)?;
+                assert!(actual.iter().zip(d).all(|(a,b)|*b==Bit::Any||a==b));
+                let mut p=compile_routing(&res)?;p.pop();p.extend(bytes);p.extend(&tail);p.push(0xc3);
+                if p.len()<best.len(){best=p;}
+            }
         }
         Some((best,work))
     }
