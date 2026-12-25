@@ -568,6 +568,46 @@ pub mod wide {
         if frame!=0{p.extend([0x48,0x81,0xc4]);p.extend(frame.to_le_bytes());}
         p.push(0xc3);Ok(p)
     }
+    /// Optimize general SSA through dead-value elimination and affine
+    /// recognition. Unsupported nonlinear expressions retain native SSA lowering.
+    pub fn optimize_ssa(program:&[Ssa],budget:usize)->Result<Compilation,ProgramError>{
+        let baseline=compile_ssa(program)?;
+        let n=program.len();let mut live=vec![false;n];live[n-1]=true;
+        for i in (0..n).rev(){if live[i]{if let Some((a,b))=program[i].operands(){live[a]=true;live[b]=true;}}}
+        let mut remap=vec![0;n];let mut compact=Vec::new();
+        for (i,&v) in program.iter().enumerate(){
+            if !live[i]{continue}
+            remap[i]=compact.len();
+            compact.push(match v{
+                Ssa::Add(a,b)=>Ssa::Add(remap[a],remap[b]),Ssa::Sub(a,b)=>Ssa::Sub(remap[a],remap[b]),
+                Ssa::Mul(a,b)=>Ssa::Mul(remap[a],remap[b]),Ssa::And(a,b)=>Ssa::And(remap[a],remap[b]),
+                Ssa::Or(a,b)=>Ssa::Or(remap[a],remap[b]),Ssa::Xor(a,b)=>Ssa::Xor(remap[a],remap[b]),_=>v});
+        }
+        let baseline_bytes=baseline.len();let mut bytes=compile_ssa(&compact)?;
+        if baseline.len()<bytes.len(){bytes=baseline;}
+        let mut affine:Vec<Value>=Vec::new();let mut constants:Vec<Option<u64>>=Vec::new();
+        for &v in &compact{
+            let (op,c)=match v{
+                Ssa::Arg(a)=>(Value::Arg(a),None),Ssa::Const(c)=>(Value::Constant(c),Some(c)),
+                Ssa::Add(a,b)=>(Value::Add(a,b),constants[a].zip(constants[b]).map(|(a,b)|a.wrapping_add(b))),
+                Ssa::Sub(a,b)=>(Value::Sub(a,b),constants[a].zip(constants[b]).map(|(a,b)|a.wrapping_sub(b))),
+                Ssa::Mul(a,b)=>if let Some(k)=constants[a]{(Value::Scale(b,k),constants[b].map(|b|b.wrapping_mul(k)))}else if let Some(k)=constants[b]{(Value::Scale(a,k),constants[a].map(|a|a.wrapping_mul(k)))}else{return Ok(Compilation{bytes,baseline_bytes,transitions:0})},
+                _=>return Ok(Compilation{bytes,baseline_bytes,transitions:0}),
+            };
+            affine.push(op);constants.push(c);
+        }
+        let candidate=compile_program(&affine,budget)?;
+        if candidate.bytes.len()<bytes.len(){bytes=candidate.bytes;}
+        Ok(Compilation{bytes,baseline_bytes,transitions:candidate.transitions})
+    }
+    #[test]
+    fn general_ssa_affine_dispatch(){
+        use Ssa::*;
+        let p=[Arg(0),Const(4),Arg(1),Mul(1,2),Add(0,3),Const(7),Add(4,5)];
+        let o=optimize_ssa(&p,100).unwrap();
+        assert_eq!(o.bytes,vec![0x48,0x8d,0x44,0xb7,7,0xc3]);
+        assert!(o.bytes.len()<o.baseline_bytes);
+    }
     /// A typed compiler-facing expression for the supported full-width
     /// semantic domains. All operations wrap modulo 2^64.
     #[derive(Clone,Debug,PartialEq,Eq)]
