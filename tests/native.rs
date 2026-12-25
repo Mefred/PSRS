@@ -130,3 +130,31 @@ fn native_mixed_functions(){
         }
     }
 }
+
+#[test]
+fn native_two_input_functions(){
+    use psrs::multi::{Affine2,synth,compile};
+    for a in [0,1,2,3,4,8,37,128,u32::MAX] {
+        for b in [0,1,2,4,8,37,128,u32::MAX] {
+            for c in [0,1,42,128,0x12345678,u32::MAX] {
+                let target=Affine2{x:a,y:b,c};
+                let (code,work)=synth(target,1000);
+                assert!(work<=1000);assert!(code.len()<=compile(target).len());
+                unsafe {
+                    let mem=mmap(std::ptr::null_mut(),4096,3,0x22,-1,0);
+                    assert_ne!(mem as isize,-1);
+                    std::ptr::copy_nonoverlapping(code.as_ptr(),mem.cast::<u8>(),code.len());
+                    assert_eq!(mprotect(mem,4096,5),0);
+                    let f:extern "C" fn(u32,u32)->u32=std::mem::transmute(mem);
+                    let mut x=123456789u32;let mut y=987654321u32;
+                    for _ in 0..128 {
+                        x=x.wrapping_mul(1664525).wrapping_add(1013904223);
+                        y=y.rotate_left(7).wrapping_add(x);
+                        assert_eq!(f(x,y),target.eval(x,y));
+                    }
+                    assert_eq!(munmap(mem,4096),0);
+                }
+            }
+        }
+    }
+}
