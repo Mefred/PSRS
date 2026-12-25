@@ -38,21 +38,23 @@ pub fn identity(w:u32)->Affine {
     if w==0 { Affine{a:0,b:0} } else { Affine{a:1,b:0}.project(w) }
 }
 pub fn cost(p:&[Op])->usize { p.iter().map(|o|o.len()).sum() }
-pub struct Search { pub left:usize, pub incomplete:bool, pub best:Vec<Op> }
+pub struct Search { pub left:usize, pub incomplete:bool, pub best:Vec<Op>, pub transitions:usize, pub rejected:usize, pub visited:usize, best_cost:usize }
 impl Search {
     fn visit(&mut self,w:u32,target:Affine,used:usize,path:&mut Vec<Op>) {
+        self.visited+=1;
         if target==identity(w) {
-            if used<cost(&self.best) { self.best=path.iter().rev().copied().collect(); }
+            if used<self.best_cost { self.best=path.iter().rev().copied().collect(); self.best_cost=used; }
             return;
         }
         for &op in OPS {
             let c=op.len();
-            if used+c>=cost(&self.best) { continue; }
+            if used+c>=self.best_cost { continue; }
             if self.left==0 { self.incomplete=true; return; }
             self.left-=1;
+            self.transitions+=1;
             let f=op.affine();
-            let Some(a)=preimage(w,f.a,target.a) else {continue};
-            let Some(b)=preimage(w,f.a,target.b.wrapping_sub(f.b)) else {continue};
+            let Some(a)=preimage(w,f.a,target.a) else {self.rejected+=1; continue};
+            let Some(b)=preimage(w,f.a,target.b.wrapping_sub(f.b)) else {self.rejected+=1; continue};
             // Both coefficients have the same residual modulus. All high
             // bits are free, so no preimage enumeration is needed.
             debug_assert_eq!(a.fixed_bits,b.fixed_bits);
@@ -67,7 +69,8 @@ pub fn synth(w:u32,baseline:Vec<Op>,budget:usize)->Search {
     assert!(baseline.len() <= 32);
     assert!(baseline.iter().all(|o| match o { Op::Shift(s) => (1..=31).contains(s), _ => true }));
     let target=baseline.iter().fold(identity(w),|v,o|compose(o.affine(),v,w));
-    let mut s=Search{left:budget,incomplete:false,best:baseline};
+    let best_cost=cost(&baseline);
+    let mut s=Search{left:budget,incomplete:false,best:baseline,transitions:0,rejected:0,visited:0,best_cost};
     s.visit(w,target,0,&mut Vec::new());
     assert_eq!(s.best.iter().fold(identity(w),|v,o|compose(o.affine(),v,w)),target);
     s
