@@ -1,0 +1,61 @@
+//! Two-input affine semantics modulo 2^32, SysV EDI/ESI -> EAX.
+use crate::preimage;
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Affine2 {pub x:u32,pub y:u32,pub c:u32}
+impl Affine2 {
+    pub fn eval(self,x:u32,y:u32)->u32 {
+        self.x.wrapping_mul(x).wrapping_add(self.y.wrapping_mul(y)).wrapping_add(self.c)
+    }
+    /// Solve s*g+d=self under a low-bit demand.
+    pub fn residual(self,w:u32,s:u32,d:u32)->Option<(u32,Self)> {
+        let x=preimage(w,s as u64,self.x as u64)?;
+        let y=preimage(w,s as u64,self.y as u64)?;
+        let c=preimage(w,s as u64,self.c.wrapping_sub(d) as u64)?;
+        Some((x.fixed_bits,Self{x:x.base as u32,y:y.base as u32,c:c.base as u32}))
+    }
+}
+fn term(reg:u8,k:u32)->Vec<u8>{
+    if k==0{return vec![0x31,0xc0]}
+    if k==1{return vec![0x89,0xc0|reg<<3]}
+    if let Ok(v)=i8::try_from(k as i32){return vec![0x6b,0xc0|reg,v as u8]}
+    let mut p=vec![0x69,0xc0|reg];p.extend(k.to_le_bytes());p
+}
+fn add(p:&mut Vec<u8>,c:u32){
+    if c==0{return}
+    if let Ok(v)=i8::try_from(c as i32){p.extend([0x83,0xc0,v as u8]);}
+    else{p.push(0x05);p.extend(c.to_le_bytes());}
+}
+pub fn compile(f:Affine2)->Vec<u8>{
+    // General fallback: EAX = x*k, ESI = y*k, then add.
+    let mut best=term(7,f.x);
+    if f.y!=0 {
+        if f.y!=1 {
+            if let Ok(v)=i8::try_from(f.y as i32){best.extend([0x6b,0xf6,v as u8]);}
+            else{best.extend([0x69,0xf6]);best.extend(f.y.to_le_bytes());}
+        }
+        best.extend([0x01,0xf0]);
+    }
+    add(&mut best,f.c);
+    let mut consider=|p:Vec<u8>|{if p.len()<best.len(){best=p;}};
+    for (a,b,base,index) in [(f.x,f.y,7u8,6u8),(f.y,f.x,6,7)] {
+        for scale in 0..4u8 {
+            let m=1u32<<scale;
+            if b!=m {continue}
+            let mut p=if a==1{vec![]}else{term(base,a)};
+            let base=if a==1{base}else{0};
+            let sib=(scale<<6)|(index<<3)|base;
+            if f.c==0{p.extend([0x8d,0x04,sib]);}
+            else if let Ok(v)=i8::try_from(f.c as i32){p.extend([0x8d,0x44,sib,v as u8]);}
+            else{p.extend([0x8d,0x84,sib]);p.extend(f.c.to_le_bytes());}
+            consider(p);
+        }
+    }
+    if f.x==0 {let mut p=term(6,f.y);add(&mut p,f.c);consider(p);}
+    best.push(0xc3);best
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]fn scaled_address(){assert_eq!(compile(Affine2{x:1,y:4,c:42}).len(),5);}
+    #[test]fn residual_even(){assert_eq!(Affine2{x:6,y:10,c:14}.residual(32,2,0),Some((31,Affine2{x:3,y:5,c:7})));}
+}
