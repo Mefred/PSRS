@@ -550,3 +550,28 @@ fn native_wide_routing_search(){
     }
  }
 }
+
+#[test]
+fn native_ssa_immediates(){
+ use psrs::wide::{Ssa,compile_ssa};
+ for c in [0,1,127,128,255,0x7fffffff,0x80000000,0xffffffff,0xffffffff80000000,u64::MAX-127,u64::MAX]{
+  for op in 0..6{
+   for reverse in [false,true]{
+    let (a,b)=if reverse{(1,0)}else{(0,1)};
+    let v=match op{0=>Ssa::Add(a,b),1=>Ssa::Sub(a,b),2=>Ssa::Mul(a,b),3=>Ssa::And(a,b),4=>Ssa::Or(a,b),_=>Ssa::Xor(a,b)};
+    let code=compile_ssa(&[Ssa::Arg(0),Ssa::Const(c),v]).unwrap();
+    unsafe{
+     let mem=mmap(std::ptr::null_mut(),4096,3,0x22,-1,0);assert_ne!(mem as isize,-1);
+     std::ptr::copy_nonoverlapping(code.as_ptr(),mem.cast::<u8>(),code.len());assert_eq!(mprotect(mem,4096,5),0);
+     let f:extern "C" fn(u64)->u64=std::mem::transmute(mem);
+     for x in [0,1,127,128,0x80000000,0x123456789abcdef0,u64::MAX]{
+      let (a,b)=if reverse{(c,x)}else{(x,c)};
+      let expected=match op{0=>a.wrapping_add(b),1=>a.wrapping_sub(b),2=>a.wrapping_mul(b),3=>a&b,4=>a|b,_=>a^b};
+      assert_eq!(f(x),expected);
+     }
+     assert_eq!(munmap(mem,4096),0);
+    }
+   }
+  }
+ }
+}
