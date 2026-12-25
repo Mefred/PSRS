@@ -468,3 +468,32 @@ fn native_wide_mixed(){
     }
  }
 }
+
+#[test]
+fn native_wide_program(){
+ use psrs::wide::{Value,compile_program};
+ let mut seed=0x123456789abcdef0u64;
+ let mut next=||{seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);seed^(seed>>31)};
+ for i in 0..512{
+    let coeff:[u64;6]=std::array::from_fn(|j|match (i+j)%4{0=>0,1=>1,2=>next()%255,_=>next()});
+    let c=next();
+    let mut program=vec![Value::Constant(c)];let mut acc=0;
+    for (j,&k) in coeff.iter().enumerate(){
+        let a=program.len();program.push(Value::Arg(j as u8));program.push(Value::Scale(a,k));
+        program.push(Value::Add(acc,a+1));acc=a+2;
+    }
+    let p=compile_program(&program,100).unwrap();assert!(p.transitions<=100);
+    unsafe{
+        let mem=mmap(std::ptr::null_mut(),4096,3,0x22,-1,0);assert_ne!(mem as isize,-1);
+        std::ptr::copy_nonoverlapping(p.bytes.as_ptr(),mem.cast::<u8>(),p.bytes.len());
+        assert_eq!(mprotect(mem,4096,5),0);
+        let f:extern "C" fn(u64,u64,u64,u64,u64,u64)->u64=std::mem::transmute(mem);
+        for _ in 0..64{
+            let x:[u64;6]=std::array::from_fn(|_|next());
+            let expected=coeff.iter().zip(x).fold(c,|v,(&k,x)|v.wrapping_add(k.wrapping_mul(x)));
+            assert_eq!(f(x[0],x[1],x[2],x[3],x[4],x[5]),expected);
+        }
+        assert_eq!(munmap(mem,4096),0);
+    }
+ }
+}
