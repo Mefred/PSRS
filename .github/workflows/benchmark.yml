@@ -24,3 +24,8 @@ jobs:
         with:
           name: psrs-external-comparison
           path: external.csv
+      - run: cargo run --release --example bitwise | python3 benchmarks/external.py > bitwise.csv
+      - uses: actions/upload-artifact@v4
+        with:
+          name: psrs-bitwise-comparison
+          path: bitwise.csv
