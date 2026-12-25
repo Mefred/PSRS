@@ -36,12 +36,12 @@ pub struct Search {pub best:Vec<Op>,pub transitions:usize,pub incomplete:bool}
 /// A baseline must have an exact proof in the supported domains.
 /// Returns None if the conservative proof checker cannot establish it.
 pub fn synth(demand:Demand,baseline:Vec<Op>,budget:usize)->Option<Search> {
-    if baseline.len()>32 || !valid(demand) || baseline.iter().any(|o|matches!(o,Op::Affine(a::Op::Shift(n)) if !(1..=31).contains(n)) || !verify(demand,&baseline){return None}
+    if baseline.len()>32 || !valid(demand) || baseline.iter().any(|o|matches!(o,Op::Affine(a::Op::Shift(n)) if !(1..=31).contains(n))) || !verify(demand,&baseline){return None}
     let mut s=Search{best:baseline,transitions:0,incomplete:false};
     let mut path=Vec::new();
     fn visit(s:&mut Search,d:Demand,path:&mut Vec<Op>,used:usize,budget:usize) {
         if d.identity() {
-            if used<s.best.iter().map(|o|o.len()).sum(){s.best=path.iter().rev().copied().collect();}
+            if used<s.best.iter().map(|o|o.len()).sum::<usize>(){s.best=path.iter().rev().copied().collect();}
             return
         }
         // At most one bridge per state, never recursively bridge without consuming an instruction.
@@ -50,7 +50,7 @@ pub fn synth(demand:Demand,baseline:Vec<Op>,budget:usize)->Option<Search> {
             for op in ops {
                 if !matches!((domain,op),(Demand::Affine(..),Op::Affine(_))|(Demand::Routing(_),Op::Routing(_))){continue}
                 let n=used+op.len();
-                if n>=s.best.iter().map(|o|o.len()).sum(){continue}
+                if n>=s.best.iter().map(|o|o.len()).sum::<usize>(){continue}
                 if s.transitions==budget{s.incomplete=true;return}
                 s.transitions+=1;
                 if let Some(next)=domain.preimage(op) {
@@ -98,5 +98,40 @@ mod tests {
     #[test]
     fn reject_invalid_baseline() {
         assert!(synth(Demand::Affine(8,Affine{a:3,b:0}),vec![],100).is_none());
+    }
+}
+
+#[cfg(test)]
+mod independent_tests {
+    use super::*;
+    fn execute(p:&[Op],mut x:u32)->u32 {
+        for &op in p {
+            x=match op {
+                Op::Affine(o)=>{let f=o.affine();(f.a.wrapping_mul(x as u64).wrapping_add(f.b)) as u32},
+                Op::Routing(o)=>match o {
+                    r::Op::Not=>!x,r::Op::Shl(n)=>x.wrapping_shl(n as u32),
+                    r::Op::Shr(n)=>x.wrapping_shr(n as u32),
+                    r::Op::Rol(n)=>x.rotate_left(n as u32),r::Op::Ror(n)=>x.rotate_right(n as u32),
+                    r::Op::And(m)=>x&m,r::Op::Or(m)=>x|m,r::Op::Xor(m)=>x^m
+                }
+            };
+        }
+        x
+    }
+    #[test]
+    fn mixed_forward_values() {
+        let ops:Vec<_>=a::OPS.iter().copied().map(Op::Affine).chain(r::OPS.iter().copied().map(Op::Routing)).collect();
+        for &first in &ops {for &second in &ops {
+            let p=vec![first,second];
+            let b=execute(&p,0)&255;
+            let a=execute(&p,1).wrapping_sub(b)&255;
+            let d=Demand::Affine(8,Affine{a:a as u64,b:b as u64});
+            if let Some(s)=synth(d,p.clone(),1000) {
+                for x in 0..256 {assert_eq!(execute(&p,x)&255,execute(&s.best,x)&255);}
+                for x in [0x80000000,0xffffffff,0x12345678,0xabcdef00] {
+                    assert_eq!(execute(&p,x)&255,execute(&s.best,x)&255);
+                }
+            }
+        }}
     }
 }
