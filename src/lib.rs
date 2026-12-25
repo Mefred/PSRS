@@ -511,7 +511,7 @@ pub mod wide {
     /// General straight-line integer SSA, including non-affine operations.
     /// Stack slots are allocated only for values with overlapping lifetimes
     /// that cannot fit in the available caller-saved register set.
-    #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+    #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
     pub enum Ssa { Arg(u8), Const(u64), Add(usize,usize), Sub(usize,usize), Mul(usize,usize), And(usize,usize), Or(usize,usize), Xor(usize,usize) }
     impl Ssa {
         fn operands(self)->Option<(usize,usize)>{
@@ -568,10 +568,47 @@ pub mod wide {
         if frame!=0{p.extend([0x48,0x81,0xc4]);p.extend(frame.to_le_bytes());}
         p.push(0xc3);Ok(p)
     }
+    /// Canonicalize pure integer SSA before liveness analysis. Aliases
+    /// retain the original value index; the final copy is represented
+    /// as an addition of zero if the result aliases an earlier node.
+    fn simplify_ssa(program:&[Ssa])->Vec<Ssa>{
+        let mut out=Vec::new();let mut map=Vec::new();
+        let mut known:Vec<Option<u64>>=Vec::new();
+        let mut intern=std::collections::HashMap::new();
+        for &v in program{
+            let mut op=match v{
+                Ssa::Add(a,b)=>Ssa::Add(map[a],map[b]),Ssa::Sub(a,b)=>Ssa::Sub(map[a],map[b]),
+                Ssa::Mul(a,b)=>Ssa::Mul(map[a],map[b]),Ssa::And(a,b)=>Ssa::And(map[a],map[b]),
+                Ssa::Or(a,b)=>Ssa::Or(map[a],map[b]),Ssa::Xor(a,b)=>Ssa::Xor(map[a],map[b]),_=>v};
+            if let Some((a,b))=op.operands(){
+                let x=known[a];let y=known[b];
+                if let (Some(x),Some(y))=(x,y){
+                    op=Ssa::Const(match op{Ssa::Add(..)=>x.wrapping_add(y),Ssa::Sub(..)=>x.wrapping_sub(y),Ssa::Mul(..)=>x.wrapping_mul(y),Ssa::And(..)=>x&y,Ssa::Or(..)=>x|y,Ssa::Xor(..)=>x^y,_=>unreachable!()});
+                }else{
+                    let alias=match op{
+                        Ssa::Add(..)|Ssa::Or(..)|Ssa::Xor(..) if x==Some(0)=>Some(b),
+                        Ssa::Add(..)|Ssa::Sub(..)|Ssa::Or(..)|Ssa::Xor(..) if y==Some(0)=>Some(a),
+                        Ssa::Mul(..) if x==Some(1)=>Some(b),Ssa::Mul(..) if y==Some(1)=>Some(a),
+                        Ssa::And(..) if x==Some(u64::MAX)=>Some(b),Ssa::And(..) if y==Some(u64::MAX)=>Some(a),
+                        Ssa::And(..)|Ssa::Or(..) if a==b=>Some(a),_=>None};
+                    if let Some(i)=alias{map.push(i);continue}
+                    if matches!(op,Ssa::Sub(..)|Ssa::Xor(..))&&a==b||matches!(op,Ssa::Mul(..)|Ssa::And(..))&&(x==Some(0)||y==Some(0)){op=Ssa::Const(0);}
+                    else if matches!(op,Ssa::Or(..))&&(x==Some(u64::MAX)||y==Some(u64::MAX)){op=Ssa::Const(u64::MAX);}
+                    else if a>b{op=match op{Ssa::Add(..)=>Ssa::Add(b,a),Ssa::Mul(..)=>Ssa::Mul(b,a),Ssa::And(..)=>Ssa::And(b,a),Ssa::Or(..)=>Ssa::Or(b,a),Ssa::Xor(..)=>Ssa::Xor(b,a),_=>op};}
+                }
+            }
+            if let Some(&i)=intern.get(&op){map.push(i);continue}
+            let i=out.len();intern.insert(op,i);map.push(i);out.push(op);known.push(if let Ssa::Const(c)=op{Some(c)}else{None});
+        }
+        let result=*map.last().unwrap();
+        if result+1!=out.len(){let z=out.len();out.push(Ssa::Const(0));out.push(Ssa::Add(result,z));}
+        out
+    }
     /// Optimize general SSA through dead-value elimination and affine
     /// recognition. Unsupported nonlinear expressions retain native SSA lowering.
     pub fn optimize_ssa(program:&[Ssa],budget:usize)->Result<Compilation,ProgramError>{
         let baseline=compile_ssa(program)?;
+        let simplified=simplify_ssa(program);let program=&simplified[..];
         let n=program.len();let mut live=vec![false;n];live[n-1]=true;
         for i in (0..n).rev(){if live[i]{if let Some((a,b))=program[i].operands(){live[a]=true;live[b]=true;}}}
         let mut remap=vec![0;n];let mut compact=Vec::new();
