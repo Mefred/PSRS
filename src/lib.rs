@@ -85,3 +85,79 @@ pub mod multi;
 pub mod register;
 
 pub mod region;
+
+pub mod wide {
+    //! Full-width affine SysV x86-64 synthesis, modulo 2^64.
+    use super::{Affine,preimage};
+    #[derive(Clone,Copy,Debug)]
+    enum Op { Add(i32), Mul(i32), Shift(u8), Neg, Not }
+    impl Op {
+        fn affine(self)->Affine {match self{
+            Self::Add(k)=>Affine{a:1,b:k as i64 as u64},
+            Self::Mul(k)=>Affine{a:k as i64 as u64,b:0},
+            Self::Shift(k)=>Affine{a:1u64<<k,b:0},
+            Self::Neg=>Affine{a:u64::MAX,b:0},
+            Self::Not=>Affine{a:u64::MAX,b:u64::MAX},
+        }}
+        fn bytes(self)->Vec<u8>{match self{
+            Self::Add(k) if i8::try_from(k).is_ok()=>vec![0x48,0x83,0xc0,k as u8],
+            Self::Add(k)=>{let mut p=vec![0x48,0x05];p.extend(k.to_le_bytes());p},
+            Self::Mul(k) if i8::try_from(k).is_ok()=>vec![0x48,0x6b,0xc0,k as u8],
+            Self::Mul(k)=>{let mut p=vec![0x48,0x69,0xc0];p.extend(k.to_le_bytes());p},
+            Self::Shift(1)=>vec![0x48,0xd1,0xe0],
+            Self::Shift(k)=>vec![0x48,0xc1,0xe0,k],
+            Self::Neg=>vec![0x48,0xf7,0xd8],
+            Self::Not=>vec![0x48,0xf7,0xd0],
+        }}
+    }
+    fn constant(v:u64)->Vec<u8>{
+        if v==0{return vec![0x31,0xc0]}
+        if let Ok(k)=u32::try_from(v){let mut p=vec![0xb8];p.extend(k.to_le_bytes());return p}
+        if let Ok(k)=i32::try_from(v as i64){let mut p=vec![0x48,0xc7,0xc0];p.extend(k.to_le_bytes());return p}
+        let mut p=vec![0x48,0xb8];p.extend(v.to_le_bytes());p
+    }
+    fn direct(f:Affine)->Vec<u8>{
+        if f.a==0{return constant(f.b)}
+        let mut p=vec![0x48,0x89,0xf8];
+        if f.a!=1{
+            if f.a==u64::MAX{p.extend(Op::Neg.bytes());}
+            else if f.a.is_power_of_two(){p.extend(Op::Shift(f.a.trailing_zeros() as u8).bytes());}
+            else if let Ok(k)=i32::try_from(f.a as i64){p.extend(Op::Mul(k).bytes());}
+            else{p=constant(f.a);p.extend([0x48,0x0f,0xaf,0xc7]);}
+        }
+        if f.b!=0{
+            if let Ok(k)=i32::try_from(f.b as i64){p.extend(Op::Add(k).bytes());}
+            else{
+                // Wide constants require movabs RCX, then ADD RAX,RCX.
+                p.extend([0x48,0xb9]);p.extend(f.b.to_le_bytes());p.extend([0x48,0x01,0xc8]);}
+        }
+        if f.a==u64::MAX&&f.b==u64::MAX{p=vec![0x48,0x89,0xf8];p.extend(Op::Not.bytes());}
+        p
+    }
+    /// Bounded one-suffix residual search. Each attempted suffix costs one
+    /// transition; direct lowering is always available. Flags are dead.
+    pub fn compile(f:Affine,budget:usize)->(Vec<u8>,usize){
+        let mut best=direct(f);let mut work=0;
+        let mut ops=vec![Op::Neg,Op::Not];
+        for k in 1..64{ops.push(Op::Shift(k));}
+        for k in [3,5,7,9,11,13,17,23,31,63,127,-3,-5,-7]{ops.push(Op::Mul(k));}
+        for k in [-128,-1,1,127]{ops.push(Op::Add(k));}
+        for o in ops.into_iter().take(budget){
+            work+=1;let step=o.affine();
+            let Some(a)=preimage(64,step.a,f.a) else{continue};
+            let Some(b)=preimage(64,step.a,f.b.wrapping_sub(step.b)) else{continue};
+            let g=Affine{a:a.base,b:b.base};
+            assert_eq!(step.a.wrapping_mul(g.a),f.a);
+            assert_eq!(step.a.wrapping_mul(g.b).wrapping_add(step.b),f.b);
+            let mut p=direct(g);p.extend(o.bytes());
+            if p.len()<best.len(){best=p;}
+        }
+        best.push(0xc3);(best,work)
+    }
+    #[test]
+    fn wide_factor(){
+        let f=Affine{a:3u64<<40,b:7u64<<40};
+        let (p,w)=compile(f,100);
+        assert!(p.len()<compile(f,0).0.len());assert!(w<=100);
+    }
+}
