@@ -406,6 +406,67 @@ pub mod wide {
         let (p,w)=compile_mixed(Affine{a:u64::MAX,b:u64::MAX},&d,0).unwrap();
         assert_eq!(p,vec![0x48,0x89,0xf8,0xc3]);assert_eq!(w,0);
     }
+    /// Straight-line SSA-like affine program with up to six SysV inputs.
+    /// Normalize all values to coefficient vectors before machine lowering.
+    #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+    pub enum Value {
+        Arg(u8), Constant(u64), Add(usize,usize), Sub(usize,usize), Scale(usize,u64),
+    }
+    #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+    pub enum ProgramError { InvalidArgument, InvalidReference, Empty }
+    pub fn normalize_program(program:&[Value])->Result<[u64;7],ProgramError>{
+        let mut values:Vec<[u64;7]>=Vec::with_capacity(program.len());
+        for &v in program{
+            let get=|i:usize|values.get(i).copied().ok_or(ProgramError::InvalidReference);
+            let mut row=[0;7];
+            match v{
+                Value::Arg(i)=>{if i>=6{return Err(ProgramError::InvalidArgument)}row[i as usize]=1;}
+                Value::Constant(c)=>row[6]=c,
+                Value::Add(a,b)=>{let a=get(a)?;let b=get(b)?;for i in 0..7{row[i]=a[i].wrapping_add(b[i]);}}
+                Value::Sub(a,b)=>{let a=get(a)?;let b=get(b)?;for i in 0..7{row[i]=a[i].wrapping_sub(b[i]);}}
+                Value::Scale(a,k)=>{let a=get(a)?;for i in 0..7{row[i]=a[i].wrapping_mul(k);}}
+            }
+            values.push(row);
+        }
+        values.last().copied().ok_or(ProgramError::Empty)
+    }
+    /// Emit six-argument affine functions. RAX is the accumulator, R10
+    /// is scratch; all argument registers remain available.
+    pub fn compile_program(program:&[Value],budget:usize)->Result<Compilation,ProgramError>{
+        let f=normalize_program(program)?;
+        if f[2..6].iter().all(|&k|k==0){
+            let target=Affine2{x:f[0],y:f[1],c:f[6]};
+            let baseline_bytes=compile2(target,0).0.len();
+            let (bytes,transitions)=compile2(target,budget);
+            return Ok(Compilation{bytes,baseline_bytes,transitions})
+        }
+        let mut p=constant(f[6]);
+        for (i,&k) in f[..6].iter().enumerate(){
+            if k==0{continue}
+            let reg=[7u8,6,2,1,8,9][i];
+            if k==1{p.extend([0x48|(reg>>3)*4,0x01,0xc0|((reg&7)<<3)]);continue}
+            // R10 = coefficient * argument, using signed immediates
+            // when possible and a full-width constant otherwise.
+            if let Ok(v)=i32::try_from(k as i64){
+                let rex=0x4c|(reg>>3);
+                if i8::try_from(v).is_ok(){p.extend([rex,0x6b,0xd0|(reg&7),v as u8]);}
+                else{p.extend([rex,0x69,0xd0|(reg&7)]);p.extend(v.to_le_bytes());}
+            }else{
+                p.extend([0x49,0xba]);p.extend(k.to_le_bytes());
+                p.extend([0x4c|(reg>>3),0x0f,0xaf,0xd0|(reg&7)]);
+            }
+            p.extend([0x4c,0x01,0xd0]);
+        }
+        p.push(0xc3);let baseline_bytes=p.len();
+        Ok(Compilation{bytes:p,baseline_bytes,transitions:0})
+    }
+    #[test]
+    fn program_normalization(){
+        use Value::*;
+        assert_eq!(normalize_program(&[Arg(5),Arg(0),Add(0,1),Scale(2,3),Sub(3,0)]),Ok([3,0,0,0,0,2,0]));
+        assert_eq!(normalize_program(&[Add(0,0)]),Err(ProgramError::InvalidReference));
+        assert_eq!(normalize_program(&[Arg(6)]),Err(ProgramError::InvalidArgument));
+    }
     /// A typed compiler-facing expression for the supported full-width
     /// semantic domains. All operations wrap modulo 2^64.
     #[derive(Clone,Debug,PartialEq,Eq)]
