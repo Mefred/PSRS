@@ -234,3 +234,104 @@ fn thread_preserves_nontermination(){
  let q=thread_jumps(&p).unwrap();assert_eq!(q.len(),1);
  assert_eq!(q[0].terminator,Terminator::Jump(0));
 }
+
+/// Emit a raw x86-64 function using the five-register region convention.
+/// Branch means ZF=1 selects yes. Memory addresses use 64-bit base registers;
+/// loads/stores transfer 32 bits. Caller supplies valid pointers and ABI state.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum EmitError {InvalidGraph,InvalidOperand,TooLarge}
+pub fn emit(blocks:&[Block])->Result<Vec<u8>,EmitError>{
+    if blocks.is_empty(){return Err(EmitError::InvalidGraph)}
+    let mut bodies=Vec::new();
+    for b in blocks{
+        let mut p=Vec::new();
+        for &i in &b.instructions{
+            match i{
+                Inst::Pure(o)=>{o.validate().map_err(|_|EmitError::InvalidOperand)?;p.extend(o.bytes());}
+                Inst::Fence=>p.extend([0x0f,0xae,0xf0]),
+                Inst::Load{dst,base,offset}|Inst::Store{src:dst,base,offset}=>{
+                    if dst>=N||base>=N{return Err(EmitError::InvalidOperand)}
+                    let r=[0u8,1,2,6,7];let m=(r[dst]<<3)|r[base];
+                    p.push(if matches!(i,Inst::Load{..}){0x8b}else{0x89});
+                    if offset==0{p.push(m);}
+                    else if let Ok(d)=i8::try_from(offset){p.extend([0x40|m,d as u8]);}
+                    else{p.push(0x80|m);p.extend(offset.to_le_bytes());}
+                }
+            }
+        }
+        bodies.push(p);
+    }
+    // Each edge is represented independently; omit fallthrough jumps.
+    let mut edges=Vec::new();
+    for (i,b) in blocks.iter().enumerate(){
+        let mut e=Vec::new();
+        match b.terminator{
+            Terminator::Return=>bodies[i].push(0xc3),
+            Terminator::Jump(t)=>{if t>=blocks.len(){return Err(EmitError::InvalidGraph)}if t!=i+1{e.push((t,None,false));}}
+            Terminator::Branch{yes,no}=>{
+                if yes>=blocks.len()||no>=blocks.len(){return Err(EmitError::InvalidGraph)}
+                if yes==no{if yes!=i+1{e.push((yes,None,false));}}
+                else if yes==i+1{e.push((no,Some(false),false));}
+                else{e.push((yes,Some(true),false));if no!=i+1{e.push((no,None,false));}}
+            }
+        }
+        edges.push(e);
+    }
+    fn size(c:Option<bool>,short:bool)->i64{if short{2}else if c.is_some(){6}else{5}}
+    let layout=|edges:&Vec<Vec<(usize,Option<bool>,bool)>>|{
+        let mut offsets=Vec::new();let mut pos=0i64;
+        for (b,e) in bodies.iter().zip(edges){offsets.push(pos);pos+=b.len() as i64+e.iter().map(|&(_,c,s)|size(c,s)).sum::<i64>();}
+        (offsets,pos)
+    };
+    loop{
+        let (offsets,_)=layout(&edges);let mut changed=false;
+        // Relax one edge at a time so offsets always match the layout.
+        'scan:for i in 0..edges.len(){
+            let mut pos=offsets[i]+bodies[i].len() as i64;
+            for (t,c,short) in &mut edges[i]{
+                let old=size(*c,*short);
+                if !*short{
+                    let target=offsets[*t]-if *t>i{old-2}else{0};
+                    if i8::try_from(target-pos-2).is_ok(){*short=true;changed=true;break 'scan}
+                }
+                pos+=old;
+            }
+        }
+        if !changed{break}
+    }
+    let(offsets,total)=layout(&edges);
+    if total>i32::MAX as i64{return Err(EmitError::TooLarge)}
+    let mut out=Vec::with_capacity(total as usize);
+    for (i,b) in bodies.iter().enumerate(){
+        out.extend(b);
+        for &(t,c,short) in &edges[i]{
+            let d=offsets[t]-out.len() as i64-size(c,short);
+            if short{out.extend([match c{None=>0xeb,Some(true)=>0x74,Some(false)=>0x75},i8::try_from(d).map_err(|_|EmitError::TooLarge)? as u8]);}
+            else{match c{None=>out.push(0xe9),Some(z)=>out.extend([0x0f,if z{0x84}else{0x85}])}out.extend(i32::try_from(d).map_err(|_|EmitError::TooLarge)?.to_le_bytes());}
+        }
+    }
+    Ok(out)
+}
+#[test]
+fn emit_short_branch_and_memory(){
+ let p=[
+    Block{instructions:vec![],terminator:Terminator::Branch{yes:2,no:1}},
+    Block{instructions:vec![Inst::Load{dst:0,base:4,offset:4}],terminator:Terminator::Return},
+    Block{instructions:vec![Inst::Store{src:0,base:4,offset:0}],terminator:Terminator::Return}
+ ];
+ assert_eq!(emit(&p).unwrap(),vec![0x74,4,0x8b,0x47,4,0xc3,0x89,0x07,0xc3]);
+}
+#[test]
+fn emit_backward_loop(){
+ let p=[Block{instructions:vec![],terminator:Terminator::Jump(0)}];
+ assert_eq!(emit(&p).unwrap(),vec![0xeb,0xfe]);
+}
+#[test]
+fn emit_long_branch(){
+ let p=[
+    Block{instructions:vec![],terminator:Terminator::Jump(2)},
+    Block{instructions:vec![Inst::Fence;50],terminator:Terminator::Return},
+    Block{instructions:vec![],terminator:Terminator::Return}
+ ];
+ assert_eq!(&emit(&p).unwrap()[..5],&[0xe9,151,0,0,0]);
+}
