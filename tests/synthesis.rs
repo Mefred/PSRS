@@ -23,9 +23,11 @@ fn compare_to_forward_oracle() {
         for &a in OPS {for &b in OPS {for &c in OPS {
             let baseline=vec![a,b,c];
             let target=baseline.iter().fold(identity(w),|v,o|compose(o.affine(),v,w));
-            let s=synth(w,baseline,100_000);
+            for memo in [false,true] {
+            let s=synth_with_memo(w,baseline.clone(),100_000,memo);
             assert!(!s.incomplete);
             assert_eq!(cost(&s.best),exact[&(target.a,target.b)]);
+            }
         }}}
     }
 }
