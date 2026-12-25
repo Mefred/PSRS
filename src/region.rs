@@ -33,8 +33,9 @@ fn transfer(i:Inst,low:&mut [bool;N],high:&mut [bool;N],flags:&mut bool)->bool{
             let need_value=low[d];let need_flags=writes&&*flags;
             if !need_value&&!high[d]&&!need_flags{return false}
             low[d]=false;high[d]=false;
-            // Keep all flag writers when flags are live: IMUL leaves
-            // some flags undefined, so do not assume a full flag kill.
+            // ADD and SUB define all modeled arithmetic flags. IMUL
+            // leaves some undefined, so retain conservative propagation.
+            if matches!(o,Op::Add(..)|Op::Sub(..)){*flags=false;}
             if need_value||need_flags{
                 match o{
                     Op::Mov(_,s)=>low[s]=true,
@@ -457,4 +458,11 @@ fn worklist_propagates_against_layout(){
  for i in 1..10001{p.push(Block{instructions:vec![],terminator:Terminator::Jump(i-1)});}
  let(q,w)=optimize_cfg(&p,RegionContract{live_out:[true;N],flags_live:true},0).unwrap();
  assert_eq!(q.len(),p.len());assert_eq!(w,0);
+}
+
+#[test]
+fn overwritten_flags_do_not_keep_dead_arithmetic(){
+ let p=[Inst::Pure(Op::Add(2,3)),Inst::Pure(Op::Sub(0,4))];
+ let(q,_)=optimize(&p,RegionContract{live_out:[true,false,false,false,false],flags_live:true},100).unwrap();
+ assert_eq!(q.len(),1);assert!(matches!(q[0],Inst::Pure(Op::Sub(0,4))));
 }
