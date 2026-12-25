@@ -115,16 +115,25 @@ pub fn optimize_cfg(blocks:&[Block],exit:RegionContract,budget:usize)->Result<(V
             std::array::from_fn(|i|live[yes].0[i]||live[no].0[i]),
             std::array::from_fn(|i|live[yes].1[i]||live[no].1[i]),true),
     };
-    // Monotone backward dataflow, including address high halves.
-    loop{
-        let mut changed=false;
-        for (i,b) in blocks.iter().enumerate().rev(){
-            let (mut low,mut high,mut flags)=outgoing(b.terminator,&live);
-            for &inst in b.instructions.iter().rev(){transfer(inst,&mut low,&mut high,&mut flags);}
-            let l=(low,high,flags);
-            if l!=live[i]{live[i]=l;changed=true;}
+    // Worklist propagation visits only predecessors of changed blocks.
+    let mut predecessors=vec![Vec::new();blocks.len()];
+    for (i,b) in blocks.iter().enumerate(){match b.terminator{
+        Terminator::Return=>{},
+        Terminator::Jump(t)=>predecessors[t].push(i),
+        Terminator::Branch{yes,no}=>{predecessors[yes].push(i);if no!=yes{predecessors[no].push(i);}}
+    }}
+    let mut queue:Vec<usize>=(0..blocks.len()).collect();
+    let mut queued=vec![true;blocks.len()];
+    while let Some(i)=queue.pop(){
+        queued[i]=false;
+        let b=&blocks[i];
+        let (mut low,mut high,mut flags)=outgoing(b.terminator,&live);
+        for &inst in b.instructions.iter().rev(){transfer(inst,&mut low,&mut high,&mut flags);}
+        let l=(low,high,flags);
+        if l!=live[i]{
+            live[i]=l;
+            for &pred in &predecessors[i]{if !queued[pred]{queued[pred]=true;queue.push(pred);}}
         }
-        if !changed{break}
     }
     let mut result=Vec::with_capacity(blocks.len());let mut work=0;
     for b in blocks{
@@ -440,4 +449,12 @@ fn cfg_memory_liveness_removes_unrelated_write(){
  let(q,_)=optimize_cfg(&p,RegionContract{live_out:[true,false,false,false,false],flags_live:false},100).unwrap();
  assert_eq!(q[0].instructions.len(),1);
  assert!(matches!(q[0].instructions[0],Inst::Pure(Op::Mov(4,4))));
+}
+
+#[test]
+fn worklist_propagates_against_layout(){
+ let mut p=vec![Block{instructions:vec![],terminator:Terminator::Return}];
+ for i in 1..10001{p.push(Block{instructions:vec![],terminator:Terminator::Jump(i-1)});}
+ let(q,w)=optimize_cfg(&p,RegionContract{live_out:[true;N],flags_live:true},0).unwrap();
+ assert_eq!(q.len(),p.len());assert_eq!(w,0);
 }
