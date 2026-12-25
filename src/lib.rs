@@ -700,11 +700,14 @@ pub mod wide {
         let baseline_bytes=baseline.len();let mut bytes=compile_ssa(&compact)?;
         if baseline.len()<bytes.len(){bytes=baseline;}
         if let Some((arg,d))=recognize_routing(&compact){
-            if arg==0{
-                if let Some((candidate,transitions))=synth_routing(&d,budget){
-                    if candidate.len()<bytes.len(){bytes=candidate;}
-                    return Ok(Compilation{bytes,baseline_bytes,transitions})
+            if let Some((mut candidate,transitions))=synth_routing(&d,budget){
+                if arg!=0{
+                    let r=[7u8,6,2,1,8,9][arg as usize];
+                    let mut prefix=vec![0x48|((r>>3)<<2),0x89,0xc7|((r&7)<<3)];
+                    prefix.append(&mut candidate);candidate=prefix;
                 }
+                if candidate.len()<bytes.len(){bytes=candidate;}
+                return Ok(Compilation{bytes,baseline_bytes,transitions})
             }
         }
         let mut affine:Vec<Value>=Vec::new();let mut constants:Vec<Option<u64>>=Vec::new();
@@ -721,6 +724,15 @@ pub mod wide {
         let candidate=compile_program(&affine,budget)?;
         if candidate.bytes.len()<bytes.len(){bytes=candidate.bytes;}
         Ok(Compilation{bytes,baseline_bytes,transitions:candidate.transitions})
+    }
+    #[test]
+    fn routing_all_arguments(){
+        for arg in 0..6{
+            let p=[Ssa::Arg(arg),Ssa::Const(u64::MAX),Ssa::Xor(0,1)];
+            let o=optimize_ssa(&p,100).unwrap();
+            assert!(o.bytes.len()<=o.baseline_bytes);
+            assert!(o.transitions>0);
+        }
     }
     #[test]
     fn general_ssa_affine_dispatch(){
