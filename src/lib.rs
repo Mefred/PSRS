@@ -251,6 +251,10 @@ pub mod wide {
     /// Construct an exact realization of arbitrary bit routes using
     /// disjoint rotation groups. Returns None for invalid input indices.
     pub fn compile_routing(demand:&[Bit;64])->Option<Vec<u8>>{
+        // Recognize whole-register byte reversal before generic routing.
+        if demand.iter().enumerate().all(|(i,&b)|b==Bit::Input(((7-i/8)*8+i%8) as u8,false)){
+            return Some(vec![0x48,0x89,0xf8,0x48,0x0f,0xc8,0xc3]);
+        }
         // Partition independent bit routes by rotation. Each group
         // occupies disjoint output bits, so OR combines them exactly.
         let mut masks=[0u64;64];let mut flip=0u64;
@@ -289,6 +293,49 @@ pub mod wide {
         assert_eq!(compile_routing(&d),Some(compile_bits(63,1<<63,(1<<63)|1)));
         d[1]=Bit::Input(1,false);assert!(compile_routing(&d).is_some());
         d[1]=Bit::Input(64,false);assert!(compile_routing(&d).is_none());
+    }
+    /// Compose routing maps, retaining constants and inverted inputs.
+    pub fn compose_routing(outer:&[Bit;64],inner:&[Bit;64])->Option<[Bit;64]>{
+        let mut out=[Bit::Any;64];
+        for (i,&b) in outer.iter().enumerate(){
+            out[i]=match b{
+                Bit::Input(j,inv)=>{
+                    let v=*inner.get(j as usize)?;
+                    match v{Bit::Any=>Bit::Any,Bit::Zero=>if inv{Bit::One}else{Bit::Zero},Bit::One=>if inv{Bit::Zero}else{Bit::One},Bit::Input(k,n)=>{if k>=64{return None}Bit::Input(k,n^inv)}}
+                }
+                _=>b,
+            };
+        }
+        Some(out)
+    }
+    /// Pull an output demand backwards through a routing operation.
+    /// Conflicting requirements or incompatible constants have no residual.
+    pub fn routing_residual(demand:&[Bit;64],step:&[Bit;64])->Option<[Bit;64]>{
+        let mut out=[Bit::Any;64];
+        for (&d,&s) in demand.iter().zip(step){
+            if d==Bit::Any{continue}
+            if matches!(d,Bit::Input(k,_) if k>=64){return None}
+            match s{
+                Bit::Input(j,inv)=>{
+                    let slot=out.get_mut(j as usize)?;
+                    let v=match d{Bit::Zero if inv=>Bit::One,Bit::One if inv=>Bit::Zero,Bit::Input(k,n)=>Bit::Input(k,n^inv),_=>d};
+                    if *slot!=Bit::Any&&*slot!=v{return None}
+                    *slot=v;
+                }
+                _=>if s!=d{return None},
+            }
+        }
+        Some(out)
+    }
+    #[test]
+    fn wide_routing_algebra(){
+        let rev=std::array::from_fn(|i|Bit::Input(((7-i/8)*8+i%8) as u8,false));
+        let id=std::array::from_fn(|i|Bit::Input(i as u8,false));
+        assert_eq!(compose_routing(&rev,&rev),Some(id));
+        assert_eq!(routing_residual(&id,&rev),Some(rev));
+        assert_eq!(compile_routing(&rev).unwrap().len(),7);
+        let mut step=id;step[1]=step[0];
+        assert!(routing_residual(&id,&step).is_none());
     }
     /// Two independent full-width SysV arguments, RDI and RSI.
     #[derive(Clone,Copy,Debug,PartialEq,Eq)]
