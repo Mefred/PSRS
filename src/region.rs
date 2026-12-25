@@ -11,8 +11,18 @@ pub enum Inst {
 /// Preserve all registers and flags at each opaque memory boundary.
 /// Memory operations retain their original order and multiplicity.
 pub fn optimize(p:&[Inst],contract:RegionContract,budget:usize)->Result<(Vec<Inst>,usize),RegionError>{
-    let mut out=Vec::new();let mut pending=Vec::new();let mut work=0;
-    for &i in p{
+    // Register algebra models low 32 bits, but addresses consume full
+    // 64-bit registers. Preserve the prefix through the last memory effect
+    // verbatim until upper-bit semantics are represented explicitly.
+    let prefix=p.iter().rposition(|i|!matches!(i,Inst::Pure(_))).map_or(0,|i|i+1);
+    for &i in &p[..prefix]{match i{
+        Inst::Pure(o)=>o.validate()?,
+        Inst::Load{dst,base,..} if dst>=N||base>=N=>return Err(RegionError::InvalidRegister),
+        Inst::Store{src,base,..} if src>=N||base>=N=>return Err(RegionError::InvalidRegister),
+        _=>{}
+    }}
+    let mut out=p[..prefix].to_vec();let mut pending=Vec::new();let mut work=0;
+    for &i in &p[prefix..]{
         match i{
             Inst::Pure(o)=>{o.validate()?;pending.push(o);}
             _=>{
@@ -94,7 +104,19 @@ pub fn optimize_cfg(blocks:&[Block],exit:RegionContract,budget:usize)->Result<(V
         if !changed{break}
     }
     let mut result=Vec::with_capacity(blocks.len());let mut work=0;
+    // A successor may consume upper register bits as an address. Until
+    // full-width liveness exists, preserve all non-return blocks whenever
+    // the graph contains memory operations.
+    let has_memory=blocks.iter().any(|b|b.instructions.iter().any(|i|matches!(i,Inst::Load{..}|Inst::Store{..})));
     for b in blocks{
+        if has_memory && b.terminator!=Terminator::Return{
+            for &i in &b.instructions{match i{
+                Inst::Load{dst,base,..} if dst>=N||base>=N=>return Err(CfgError::Region(RegionError::InvalidRegister)),
+                Inst::Store{src,base,..} if src>=N||base>=N=>return Err(CfgError::Region(RegionError::InvalidRegister)),
+                _=>{}
+            }}
+            result.push(b.clone());continue
+        }
         let contract=match b.terminator{
             Terminator::Return=>exit,
             _=>RegionContract{live_out:outgoing(b.terminator,&live),flags_live:true}
@@ -365,4 +387,12 @@ fn long_jump_chain(){
  let mut p:Vec<_>=(0..10000).map(|i|Block{instructions:vec![],terminator:Terminator::Jump(i+1)}).collect();
  p.push(Block{instructions:vec![],terminator:Terminator::Return});
  let q=thread_jumps(&p).unwrap();assert_eq!(q.len(),2);
+}
+
+#[test]
+fn preserves_address_zero_extension(){
+ let p=[Inst::Pure(Op::Mov(4,4)),Inst::Load{dst:0,base:4,offset:0}];
+ let c=RegionContract{live_out:[true,false,false,false,false],flags_live:false};
+ let(q,_)=optimize(&p,c,100).unwrap();
+ assert!(matches!(q[0],Inst::Pure(Op::Mov(4,4))));
 }
