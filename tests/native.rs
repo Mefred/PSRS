@@ -106,3 +106,27 @@ fn native_routing_functions(){
         }
     }}
 }
+
+#[test]
+fn native_mixed_functions(){
+    use psrs::{mixed::{self,Demand,Op as M},routing::Op as R};
+    for k in 1..32u8 {
+        let a=0u32.wrapping_sub(1u32<<k);
+        let d=Demand::Affine(32,psrs::Affine{a:a as u64,b:u32::MAX as u64});
+        let p=vec![M::Affine(Op::Shift(k)),M::Routing(R::Not)];
+        let code=mixed::compile(d,p,1000).unwrap();
+        unsafe {
+            let mem=mmap(std::ptr::null_mut(),4096,3,0x22,-1,0);
+            assert_ne!(mem as isize,-1);
+            std::ptr::copy_nonoverlapping(code.as_ptr(),mem.cast::<u8>(),code.len());
+            assert_eq!(mprotect(mem,4096,5),0);
+            let f:extern "C" fn(u32)->u32=std::mem::transmute(mem);
+            let mut x=123456789u32;
+            for _ in 0..256 {
+                x=x.wrapping_mul(1664525).wrapping_add(1013904223);
+                assert_eq!(f(x),!(x<<k));
+            }
+            assert_eq!(munmap(mem,4096),0);
+        }
+    }
+}
