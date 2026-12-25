@@ -216,3 +216,67 @@ mod derived_tests {
         assert_eq!(p[1].bytes(),vec![0x05,1,0xef,0xcd,0xab]);
     }
 }
+
+/** Dynamic constructive completion at each residual state.
+ * Exhaustiveness is relative to the fixed grammar plus these completions,
+ * not the entire x86 instruction set.
+ */
+pub fn synth_dynamic(w:u32,target:Affine,budget:usize)->Search {
+    let baseline=derive(w,target);
+    let target=target.project(w);
+    let mut s=Search{left:budget,incomplete:false,best_cost:cost(&baseline),best:baseline,transitions:0,rejected:0,visited:0,seen:[None;MEMO_SLOTS],memo:false,dominated:0};
+    fn visit(s:&mut Search,w:u32,f:Affine,used:usize,path:&mut Vec<Op>) {
+        s.visited+=1;
+        if f==identity(w) {
+            if used<s.best_cost {s.best=path.iter().rev().copied().collect();s.best_cost=used;}
+            return
+        }
+        // Charge constructive completion separately from fixed transitions.
+        if s.left==0 {s.incomplete=true;return}
+        s.left-=1;s.transitions+=1;
+        let prefix=derive(w,f);
+        let c=used+cost(&prefix);
+        if c<s.best_cost {
+            s.best=prefix.into_iter().chain(path.iter().rev().copied()).collect();
+            s.best_cost=c;
+        }
+        // Every nonidentity continuation needs at least one two-byte instruction.
+        if used+2>=s.best_cost{return}
+        for (i,&op) in OPS.iter().enumerate() {
+            if !ACTIVE[i] || used+op.len()>=s.best_cost {continue}
+            if s.left==0 {s.incomplete=true;return}
+            s.left-=1;s.transitions+=1;
+            if let Some((n,r))=STEPS[i].apply(w,f) {
+                path.push(op);visit(s,n,r,used+op.len(),path);path.pop();
+                if s.incomplete{return}
+            }else{s.rejected+=1;}
+        }
+    }
+    visit(&mut s,w,target,0,&mut Vec::new());
+    assert_eq!(s.best.iter().fold(identity(w),|v,o|compose(o.affine(),v,w)),target);
+    s
+}
+#[cfg(test)]
+mod dynamic_tests {
+    use super::*;
+    #[test]
+    fn derived_residual_immediate() {
+        // 254*x = (127*x)<<1; 5 bytes rather than a 6-byte imm32 multiply.
+        let s=synth_dynamic(32,Affine{a:254,b:0},10000);
+        assert!(cost(&s.best)<=5);
+        assert!(s.transitions<=10000);
+    }
+    #[test]
+    fn bounded_dynamic_targets() {
+        let mut x=1u64;
+        for w in [8,16,32] {for _ in 0..256 {
+            x=x.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let f=Affine{a:x>>32,b:x&0xffff_ffff}.project(w);
+            for budget in [0,10,100] {
+                let s=synth_dynamic(w,f,budget);
+                assert!(s.transitions<=budget);
+                assert!(cost(&s.best)<=cost(&derive(w,f)));
+            }
+        }}
+    }
+}
