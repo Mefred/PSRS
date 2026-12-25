@@ -7,11 +7,18 @@ import time
 import statistics
 
 rows = list(csv.DictReader(sys.stdin))
+def expression(r):
+    a,b=int(r["a"]),int(r["b"])
+    n=a%31+1
+    if r["family"]=="masks": return f"(x & UINT32_C({a})) ^ UINT32_C({b})"
+    if r["family"]=="rotate": return f"((x << {n}) | (x >> {32-n})) & UINT32_C({b})"
+    if r["family"]=="shift": return f"~((x >> {n}) | UINT32_C({b}))"
+    return f"x * UINT32_C({a}) + UINT32_C({b})"
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     source = root / "targets.c"
     source.write_text("#include <stdint.h>\n" + "\n".join(
-        f"uint32_t f{r['id']}(uint32_t x) {{ return x * UINT32_C({r['a']}) + UINT32_C({r['b']}); }}"
+        f"uint32_t f{r['id']}(uint32_t x) {{ return {expression(r)}; }}"
         for r in rows))
     for compiler in ("gcc", "clang"):
         print(subprocess.check_output([compiler, "--version"], text=True).splitlines()[0], file=sys.stderr)
