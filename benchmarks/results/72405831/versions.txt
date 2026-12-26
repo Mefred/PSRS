@@ -1,0 +1,8 @@
+gcc (Debian 14.2.0-19) 14.2.0
+Debian clang version 19.1.7 (3+b1)
+rustc 1.101.0 (4fe83d837 2026-12-22)
+GNU assembler (GNU Binutils for Debian) 2.44
+rustc 1.103.0-nightly (6f5af70d5 2026-12-25)
+seed 72405831
+driver_bytes 399640
+model name	: INTEL(R) XEON(R) PLATINUM 8573C
