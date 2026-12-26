@@ -14,6 +14,8 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialOrd, Ord, PartialEq, Eq)]
 pub enum Stage {
     Conventional,
+    /// Conventional code with global allocation and scheduling, no synthesis.
+    Control,
     Constructive,
     Search,
     Mixed,
@@ -288,9 +290,77 @@ impl Sink for Search<'_> {
         Ok(())
     }
 }
+/// Schedule the subtree needing more registers first (Sethi-Ullman).
+/// Pure operations only. A shared definition is emitted exactly once.
+/// Use an explicit stack to handle arbitrarily deep validated input.
+fn schedule(p: &[Ssa]) -> Vec<Ssa> {
+    let mut need = Vec::with_capacity(p.len());
+    for &v in p {
+        let rank = match v.operands() {
+            None => 1usize,
+            Some((a, b)) => {
+                let (x, y): (usize, usize) = (need[a], need[b]);
+                x.max(y) + usize::from(x == y)
+            }
+        };
+        need.push(rank);
+    }
+    let mut stack = vec![(p.len() - 1, false)];
+    let mut out = Vec::with_capacity(p.len());
+    let mut map = vec![usize::MAX; p.len()];
+    while let Some((i, ready)) = stack.pop() {
+        if map[i] != usize::MAX {
+            continue;
+        }
+        if !ready {
+            if let Some((a, b)) = p[i].operands() {
+                let (first, last) = if need[a] >= need[b] { (a, b) } else { (b, a) };
+                stack.extend([(i, true), (last, false), (first, false)]);
+                continue;
+            }
+        }
+        map[i] = out.len();
+        out.push(match p[i] {
+            Add(a, b) => Add(map[a], map[b]),
+            Sub(a, b) => Sub(map[a], map[b]),
+            Mul(a, b) => Mul(map[a], map[b]),
+            And(a, b) => And(map[a], map[b]),
+            Or(a, b) => Or(map[a], map[b]),
+            Xor(a, b) => Xor(map[a], map[b]),
+            v => v,
+        });
+    }
+    out
+}
+fn global(p: &[Ssa], report: &mut Report) -> Result<(), ProgramError> {
+    let consider = |q: &[Ssa], r: &mut Report| -> Result<(), ProgramError> {
+        if !r.work.take(Lower, 5 * q.len()) {
+            return Ok(());
+        }
+        let bytes = lower_ssa(q, true)?;
+        r.trials += 1;
+        if bytes.len() < r.compilation.bytes.len() {
+            r.compilation.bytes = bytes;
+            r.accepted += 1;
+        }
+        Ok(())
+    };
+    consider(p, report)?;
+    // One rank per node and at most three stack entries per definition.
+    if report.work.take(Expand, 4 * p.len()) {
+        let q = schedule(p);
+        if report.work.take(Memo, p.len()) && q != p {
+            consider(&q, report)?
+        }
+    }
+    Ok(())
+}
 impl Search<'_> {
     fn run(&mut self, stage: Stage) -> Result<(), ProgramError> {
         let p = self.p;
+        if stage == Stage::Control {
+            return global(p, &mut self.report);
+        }
         if !self.report.work.take(Expand, p.len()) {
             return Ok(());
         }
@@ -303,15 +373,12 @@ impl Search<'_> {
         }
         self.plans = vec![None; p.len()];
         explore(p, &uses, stage, self)?;
-        if stage == Stage::Global && self.report.work.take(Translate, p.len() + 2 * self.nodes) {
-            let q = rebuild(p, &self.plans);
-            if self.report.work.take(Lower, 5 * q.len()) {
-                let bytes = lower_ssa(&q, true)?;
-                self.report.trials += 1;
-                if bytes.len() < self.report.compilation.bytes.len() {
-                    self.report.compilation.bytes = bytes;
-                    self.report.accepted += 1;
-                }
+        if stage == Stage::Global {
+            let rewritten = self.report.accepted != 0;
+            global(p, &mut self.report)?;
+            if rewritten && self.report.work.take(Translate, p.len() + 2 * self.nodes) {
+                let q = rebuild(p, &self.plans);
+                global(&q, &mut self.report)?;
             }
         }
         Ok(())

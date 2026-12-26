@@ -240,7 +240,7 @@ fn main() {
                         black_box(baseline).len(),
                         if rep == 0 { &ir } else { "" }
                     );
-                    let stages = [Conventional, Constructive, Search, Mixed, Global];
+                    let stages = [Conventional, Control, Constructive, Search, Mixed, Global];
                     for i in 0..stages.len() {
                         let stage = stages[(i + rep) % stages.len()];
                         let t = Instant::now();

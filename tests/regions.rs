@@ -214,3 +214,23 @@ fn native_residuals_and_spills() {
         }
     }
 }
+
+#[test]
+fn pressure_scheduling_is_a_separate_control() {
+    let mut p = vec![Arg(0), Arg(1)];
+    for i in 0..32 {
+        p.extend([Const(0xffff0000ffff0000 + i as u64), Xor(i % 2, 2 + i * 2)])
+    }
+    let mut root = 3;
+    for i in 1..32 {
+        p.push(Add(root, 3 + i * 2));
+        root = p.len() - 1
+    }
+    let prepared = prepare(&p).unwrap();
+    let baseline = prepared.run(Conventional, 0).unwrap();
+    let control = prepared.run(Control, 4096).unwrap();
+    let full = prepared.run(Global, 4096).unwrap();
+    assert!(control.compilation.bytes.len() < baseline.compilation.bytes.len());
+    assert_eq!(control.work.count(Kind::Residual), 0);
+    assert!(full.compilation.bytes.len() <= control.compilation.bytes.len());
+}
