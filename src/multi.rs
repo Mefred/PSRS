@@ -1,5 +1,5 @@
 //! Two-input affine semantics modulo 2^32, SysV EDI/ESI -> EAX.
-use crate::preimage;
+use crate::{preimage,work::{Work,Kind::*}};
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub struct Affine2 {pub x:u32,pub y:u32,pub c:u32}
 impl Affine2 {
@@ -89,10 +89,8 @@ fn specialized(f:Affine2,w:u32,shift:u32,inverse:u32,offset:u32)->Option<(u32,Af
     let solve=|v:u32| ((v as u64>>t) as u32).wrapping_mul(inverse)&mask;
     Some((nw,Affine2{x:solve(f.x),y:solve(f.y),c:solve(c)}))
 }
-/// Bounded backward search over affine suffixes. Each attempted
-/// residual transition consumes one budget unit.
-pub fn synth(f:Affine2,budget:usize)->(Vec<u8>,usize){
-    use crate::synthesis::OPS;
+/// Fixed constructive incumbent, including short divisors and signed factors.
+pub fn constructive(f:Affine2)->Vec<u8>{
     let mut best=compile(f);
     // Construct a common-factor suffix without traversing instruction sequences.
     fn gcd(mut a:u32,mut b:u32)->u32{while b!=0{let r=a%b;a=b;b=r;}a}
@@ -174,21 +172,24 @@ pub fn synth(f:Affine2,budget:usize)->(Vec<u8>,usize){
             }
         }
     }
-    if budget==0{return (best,0)}
-    let steps:Vec<_>=OPS.iter().map(|&o|{
-        let a=o.affine();
-        let k=a.a as u32;
-        let shift=k.trailing_zeros();
-        let inverse=if k==0{0}else{preimage(32,(k>>shift) as u64,1).map(|p|p.base as u32).unwrap_or(0)};
-        (o,shift,inverse,a.b as u32)
-    }).collect();
-    let mut work=0;
-    let mut seen=std::collections::HashMap::new();
-    fn visit(f:Affine2,w:u32,path:&mut Vec<crate::synthesis::Op>,used:usize,best:&mut Vec<u8>,work:&mut usize,budget:usize,steps:&[(crate::synthesis::Op,u32,u32,u32)],seen:&mut std::collections::HashMap<(u32,Affine2),usize>){
-        if seen.get(&(w,f)).is_some_and(|&n|n<=used){return}
-        if seen.len()<4096{seen.insert((w,f),used);}
-        if used+3>=best.len(){return}
+    best
+}
+pub fn synth(f:Affine2,budget:usize)->(Vec<u8>,usize){
+    let (p,w)=synth_metered(f,budget);
+    (p,w.used())
+}
+pub fn synth_metered(f:Affine2,budget:usize)->(Vec<u8>,Work){
+    let mut best=constructive(f);
+    let mut work=Work::new(budget);
+    type Memo=[Option<(u32,Affine2,usize)>;128];
+    fn visit(f:Affine2,w:u32,path:&mut Vec<crate::synthesis::Op>,used:usize,best:&mut Vec<u8>,work:&mut Work,seen:&mut Memo){
+        if !work.take(Expand,1)||!work.take(Bound,1)||used+3>=best.len(){return}
+        if !work.take(Memo,1){return}
+        let slot=((w^f.x.rotate_left(11)^f.y.rotate_left(21)^f.c).wrapping_mul(0x9e3779b9)>>25) as usize;
+        if seen[slot].is_some_and(|(width,key,n)|width==w && key==f && n<=used){return}
+        if !work.take(Bound,1){return}
         if compile_len(f)+used<best.len(){
+            if !work.take(Lower,1+path.len()){return}
             let mut p=compile(f);p.pop();
             for &o in path.iter().rev(){p.extend(o.bytes());}
             p.push(0xc3);
@@ -196,17 +197,28 @@ pub fn synth(f:Affine2,budget:usize)->(Vec<u8>,usize){
             *best=p;
         }
         if w==0{return}
-        for &(o,shift,inverse,offset) in steps {
+        for &o in crate::synthesis::OPS {
+            if !work.take(Generate,1)||!work.take(Bound,1){return}
             let n=used+o.len();
             if n+3>=best.len(){continue}
-            if *work>=budget{return}
-            *work+=1;
-            if let Some((nw,g))=specialized(f,w,shift,inverse,offset){
-                path.push(o);visit(g,nw,path,n,best,work,budget,steps,seen);path.pop();
+            if !work.take(Residual,4){return}
+            let a=o.affine();
+            let k=a.a as u32;
+            let shift=k.trailing_zeros();
+            let inverse=if k==0{0}else{preimage(32,(k>>shift) as u64,1).unwrap().base as u32};
+            if let Some((nw,g))=specialized(f,w,shift,inverse,a.b as u32){
+                if !work.take(Verify,3){return}
+                let mask=((1u64<<w)-1) as u32;
+                assert_eq!(g.x.wrapping_mul(k)&mask,f.x);
+                assert_eq!(g.y.wrapping_mul(k)&mask,f.y);
+                assert_eq!(g.c.wrapping_mul(k).wrapping_add(a.b as u32)&mask,f.c);
+                path.push(o);visit(g,nw,path,n,best,work,seen);path.pop();
+                if work.exhausted(){return}
             }
         }
+        if work.take(Memo,1){seen[slot]=Some((w,f,used))}
     }
-    visit(f,32,&mut Vec::new(),0,&mut best,&mut work,budget,&steps,&mut seen);
+    visit(f,32,&mut Vec::new(),0,&mut best,&mut work,&mut [None;128]);
     (best,work)
 }
 

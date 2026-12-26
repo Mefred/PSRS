@@ -1,4 +1,5 @@
 //! Bit-routing domain: each output bit is a constant or a possibly inverted input bit.
+use crate::work::{Work,Kind::*};
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Bit { Any, Zero, One, Input(u8,bool) }
 pub type Routing = [Bit;32];
@@ -14,11 +15,12 @@ pub fn compose(outer:&Routing,inner:&Routing)->Routing {
 pub fn residual(step:&Routing,demand:&Routing)->Option<Routing> {
     let mut out=[Bit::Any;32];
     for (&s,&d) in step.iter().zip(demand) {
+        if matches!(d,Bit::Input(i,_) if i>=32){return None}
         if d==Bit::Any {continue}
         match s {
             Bit::Input(i,n)=>{
                 let v=if n {invert(d)} else {d};
-                let slot=&mut out[i as usize];
+                let slot=out.get_mut(i as usize)?;
                 if *slot!=Bit::Any && *slot!=v {return None}
                 *slot=v;
             }
@@ -95,31 +97,36 @@ impl Op {
 pub const OPS:&[Op]=&[Op::Not,Op::Shl(1),Op::Shl(2),Op::Shr(1),Op::Shr(2),Op::Rol(1),Op::Ror(1),Op::And(15),Op::Or(1),Op::Xor(1)];
 pub fn cost(p:&[Op])->usize {p.iter().map(|o|o.len()).sum()}
 pub fn evaluate(p:&[Op])->Routing {p.iter().fold(identity(),|v,o|compose(&o.routing(),&v))}
-pub struct Search {pub best:Vec<Op>,pub transitions:usize,pub incomplete:bool}
+pub struct Search {pub work:Work,pub best:Vec<Op>,pub transitions:usize,pub incomplete:bool}
 pub fn synth(baseline:Vec<Op>,mask:u32,budget:usize)->Search {
     assert!(baseline.len()<=32);
     let mut demand=evaluate(&baseline);
     for (i,b) in demand.iter_mut().enumerate(){if mask>>i&1==0 {*b=Bit::Any}}
-    let mut s=Search{best:baseline,transitions:0,incomplete:false};
-    let id=identity();
-    let steps:Vec<_>=OPS.iter().map(|o|o.routing()).collect();
-    fn visit(s:&mut Search,d:&Routing,id:&Routing,steps:&[Routing],path:&mut Vec<Op>,used:usize,budget:usize) {
-        if satisfies(id,d) {
-            if used<cost(&s.best){s.best=path.iter().rev().copied().collect();}
+    let mut best=cost(&baseline);
+    let mut s=Search{work:Work::new(budget),best:baseline,transitions:0,incomplete:false};
+    fn visit(s:&mut Search,d:&Routing,id:&Routing,path:&mut Vec<Op>,used:usize,best:&mut usize){
+        if !s.work.take(Expand,1)||!s.work.take(Verify,32){return}
+        if satisfies(id,d){
+            if used<*best && s.work.take(Translate,path.len()){
+                s.best=path.iter().rev().copied().collect();*best=used;
+            }
             return
         }
-        for (&op,step) in OPS.iter().zip(steps) {
+        if !s.work.take(Bound,1)||used+2>=*best{return}
+        for &op in OPS{
+            if !s.work.take(Generate,1)||!s.work.take(Bound,1){return}
             let n=used+op.len();
-            if n>=cost(&s.best){continue}
-            if s.transitions==budget {s.incomplete=true;return}
+            if n>=*best{continue}
+            if !s.work.take(Translate,32)||!s.work.take(Residual,32){return}
             s.transitions+=1;
-            if let Some(r)=residual(step,d) {
-                path.push(op);visit(s,&r,id,steps,path,n,budget);path.pop();
-                if s.incomplete{return}
+            if let Some(r)=residual(&op.routing(),d){
+                path.push(op);visit(s,&r,id,path,n,best);path.pop();
+                if s.work.exhausted(){return}
             }
         }
     }
-    visit(&mut s,&demand,&id,&steps,&mut Vec::new(),0,budget);
+    visit(&mut s,&demand,&identity(),&mut Vec::new(),0,&mut best);
+    s.incomplete=s.work.exhausted();
     assert!(satisfies(&evaluate(&s.best),&demand));
     s
 }

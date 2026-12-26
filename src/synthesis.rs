@@ -63,8 +63,7 @@ fn slot(k:(u32,u64,u64))->usize {
 
 // Fixed EAX input/output, low 1..32 bits demanded, flags dead.
 // This experimental grammar is deliberately finite.
-#[derive(Clone, Copy, Debug)]
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op { Add(i8), Mul(i8), Shift(u8), Neg, Zero, Inc, Dec, Not, Lea3, Lea5, Lea9, AddWide(i32), MulWide(i32), Mov(u32), LeaDisp(u8,i8) }
 impl Op {
     pub const fn affine(self) -> Affine {
@@ -296,9 +295,13 @@ fn metered_bound(w:u32,f:Affine,work:&mut Work)->Option<usize> {
  * not the entire x86 instruction set.
  */
 pub fn synth_dynamic(w:u32,target:Affine,budget:usize)->Search {
+    dynamic_with_work(w,target,Work::new(budget))
+}
+pub(crate) fn dynamic_with_work(w:u32,target:Affine,work:Work)->Search {
     let baseline=derive(w,target);
     let target=target.project(w);
-    let mut s=Search::start(baseline,budget,false);
+    let mut s=Search::start(baseline,work.remaining(),false);
+    s.work=work;
     fn visit(s:&mut Search,w:u32,f:Affine,used:usize,path:&mut Vec<Op>) {
         if !s.work.take(Expand,1){return}
         s.visited+=1;

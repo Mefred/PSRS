@@ -1,8 +1,11 @@
 //! SysV x86-64: input EDI, output EAX, flags dead.
 use crate::{Affine,synthesis::{self,Op}};
 pub fn compile(target:Affine,budget:usize)->Vec<u8>{
+    compile_metered(target,crate::work::Work::new(budget)).0
+}
+pub fn compile_metered(target:Affine,work:crate::work::Work)->(Vec<u8>,crate::work::Work){
     let f=target.project(32);
-    let s=synthesis::synth_dynamic(32,f,budget);
+    let s=synthesis::dynamic_with_work(32,f,work);
     let mut best=vec![0x97]; // Both EAX and EDI are caller-saved.
     for op in &s.best {best.extend(op.bytes());}
     let mut consider=|p:Vec<u8>|{if p.len()<best.len(){best=p;}};
@@ -89,7 +92,7 @@ pub fn compile(target:Affine,budget:usize)->Vec<u8>{
             consider(p);
         }
     }
-    best.push(0xc3);best
+    best.push(0xc3);(best,s.work)
 }
 #[cfg(test)]
 mod tests {

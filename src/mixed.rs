@@ -1,4 +1,5 @@
 //! Mixed search over exact residual constraints. Unsupported bridges are skipped.
+use crate::work::{Work,Kind::*};
 use crate::{Affine,bridge,routing as r,synthesis as a};
 #[derive(Clone,Copy,Debug)]
 pub enum Op { Affine(a::Op), Routing(r::Op) }
@@ -32,35 +33,51 @@ impl Demand {
         }
     }
 }
-pub struct Search {pub best:Vec<Op>,pub transitions:usize,pub incomplete:bool}
+pub struct Search {pub work:Work,pub best:Vec<Op>,pub transitions:usize,pub incomplete:bool}
 /// A baseline must have an exact proof in the supported domains.
 /// Returns None if the conservative proof checker cannot establish it.
 pub fn synth(demand:Demand,baseline:Vec<Op>,budget:usize)->Option<Search> {
+    if baseline.iter().any(|o|matches!(o,Op::Affine(a::Op::LeaDisp(n,_)) if *n>3)){return None}
     if baseline.len()>32 || !valid(demand) || baseline.iter().any(|o|matches!(o,Op::Affine(a::Op::Shift(n)) if !(1..=31).contains(n))) || !verify(demand,&baseline){return None}
-    let mut s=Search{best:baseline,transitions:0,incomplete:false};
+    let mut s=Search{work:Work::new(budget),best:baseline,transitions:0,incomplete:false};
     let mut path=Vec::new();
-    fn visit(s:&mut Search,d:Demand,path:&mut Vec<Op>,used:usize,budget:usize) {
+    fn visit(s:&mut Search,d:Demand,path:&mut Vec<Op>,used:usize,best:&mut usize) {
+        if !s.work.take(Expand,1){return}
+        if matches!(d,Demand::Routing(_)) && !s.work.take(Verify,32){return}
         if d.identity() {
-            if used<s.best.iter().map(|o|o.len()).sum::<usize>(){s.best=path.iter().rev().copied().collect();}
+            if used<*best && s.work.take(Translate,path.len()){
+                *best=used;s.best=path.iter().rev().copied().collect();
+            }
             return
         }
-        // At most one bridge per state, never recursively bridge without consuming an instruction.
-        for domain in [Some(d),d.bridge()].into_iter().flatten() {
+        if !s.work.take(Bound,1)||used+2>=*best{return}
+        for cross in [false,true]{
+            let domain=if cross{
+                // Reserve scans for width, two concrete evaluations, symbolic
+                // reconstruction and equality in the conservative bridge.
+                if !s.work.take(Translate,6*32){return}
+                let Some(q)=d.bridge() else{continue};q
+            }else{d};
             let ops=a::OPS.iter().copied().map(Op::Affine).chain(r::OPS.iter().copied().map(Op::Routing));
-            for op in ops {
+            for op in ops{
+                if !s.work.take(Generate,1){return}
                 if !matches!((domain,op),(Demand::Affine(..),Op::Affine(_))|(Demand::Routing(_),Op::Routing(_))){continue}
                 let n=used+op.len();
-                if n>=s.best.iter().map(|o|o.len()).sum::<usize>(){continue}
-                if s.transitions==budget{s.incomplete=true;return}
+                if !s.work.take(Bound,1){return}
+                if n>=*best{continue}
+                let units=if matches!(domain,Demand::Routing(..)){64}else{3};
+                if !s.work.take(Residual,units){return}
                 s.transitions+=1;
-                if let Some(next)=domain.preimage(op) {
-                    path.push(op);visit(s,next,path,n,budget);path.pop();
-                    if s.incomplete{return}
+                if let Some(next)=domain.preimage(op){
+                    path.push(op);visit(s,next,path,n,best);path.pop();
+                    if s.work.exhausted(){return}
                 }
             }
         }
     }
-    visit(&mut s,demand,&mut path,0,budget);
+    let mut best=s.best.iter().map(|o|o.len()).sum();
+    visit(&mut s,demand,&mut path,0,&mut best);
+    s.incomplete=s.work.exhausted();
     assert!(verify(demand,&s.best));
     Some(s)
 }
@@ -139,12 +156,17 @@ mod independent_tests {
 /// Emit a native function from a verified mixed-domain demand.
 /// For partial demands, only the demanded output bits are specified.
 pub fn compile(demand:Demand,baseline:Vec<Op>,budget:usize)->Option<Vec<u8>> {
+    Some(compile_metered(demand,baseline,budget)?.0)
+}
+pub fn compile_metered(demand:Demand,baseline:Vec<Op>,budget:usize)->Option<(Vec<u8>,Work)>{
     let s=synth(demand,baseline,budget)?;
+    let mut work=s.work;
     let mut code=vec![0x89,0xf8];
     for op in s.best {code.extend(op.bytes());}
     code.push(0xc3);
     if let Demand::Affine(32,f)=demand {
-        let candidate=crate::abi::compile(f,budget);
+        let (candidate,remaining)=crate::abi::compile_metered(f,work);
+        work=remaining;
         if candidate.len()<code.len(){code=candidate;}
     }
     if let Demand::Routing(d)=demand {
@@ -155,5 +177,5 @@ pub fn compile(demand:Demand,baseline:Vec<Op>,budget:usize)->Option<Vec<u8>> {
             if candidate.len()<code.len(){code=candidate;}
         }
     }
-    Some(code)
+    Some((code,work))
 }

@@ -37,7 +37,11 @@ fn bounded_truth_tables() {
                     continue;
                 }
                 seen.insert(table.clone(), cost);
-                let result = synth_with_memo(w, path.clone(), 100000, true);
+                // Deliberately make the incumbent suboptimal. Otherwise a solver
+                // that never improves its input could pass this entire oracle.
+                let mut baseline = path.clone();
+                baseline.extend([psrs::synthesis::Op::Not; 2]);
+                let result = synth_with_memo(w, baseline, 1_000_000, true);
                 assert_eq!(result.outcome, Outcome::Optimal);
                 let mut actual = id.clone();
                 let mut size = 0;
@@ -117,5 +121,38 @@ fn register_search_cannot_replenish_a_failed_reservation() {
         let mut w = Work::new(n);
         let _ = optimize_metered(&p, c, &mut w).unwrap();
         assert!(w.used() <= n);
+    }
+}
+
+#[test]
+fn legacy_domain_budgets_and_invalid_operands() {
+    use psrs::{mixed as m, multi, routing as r, synthesis as a};
+    let identity = r::identity();
+    let mut invalid = identity;
+    invalid[3] = r::Bit::Input(32, false);
+    assert!(r::residual(&invalid, &identity).is_none());
+    assert!(r::residual(&identity, &invalid).is_none());
+    let demand = m::Demand::Affine(32, Affine { a: 3, b: 1 });
+    assert!(m::synth(demand, vec![m::Op::Affine(a::Op::LeaDisp(64, 1))], 1).is_none());
+    for n in [0, 1, 2, 9, 32, 100, 512, 2048, 10000] {
+        let (_, w) = m::compile_metered(
+            demand,
+            vec![m::Op::Affine(a::Op::Mul(3)), m::Op::Affine(a::Op::Inc)],
+            n,
+        )
+        .unwrap();
+        assert!(w.used() <= n);
+        let (_, work) = multi::synth_metered(
+            multi::Affine2 {
+                x: 397,
+                y: 101,
+                c: 7,
+            },
+            n,
+        );
+        assert!(work.used() <= n);
+        let q = r::synth(vec![r::Op::Shl(1), r::Op::Shr(1)], u32::MAX, n);
+        assert!(q.work.used() <= n);
+        assert_eq!(q.work.exhausted(), q.incomplete);
     }
 }
