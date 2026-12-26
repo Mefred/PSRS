@@ -43,3 +43,26 @@ fn budget_and_projection() {
 
 #[test]
 fn encoding_cost_agrees() { for &op in OPS { assert_eq!(op.len(),op.bytes().len()); } }
+
+#[test]
+fn work_and_proofs_are_separate_from_transitions() {
+    use psrs::work::{Kind::*, Outcome};
+    let p = vec![Op::Add(3), Op::Mul(7), Op::Not];
+    let done = synth_with_memo(8, p.clone(), usize::MAX, true);
+    assert_eq!(done.outcome, Outcome::Optimal);
+    assert!(done.work.count(Memo) > 0);
+    assert!(done.work.used() > done.transitions);
+    assert_eq!(done.meets_limit(cost(&done.best) - 1), Outcome::Infeasible);
+    for budget in [0, 1, 2, 17, 100, done.work.used()-1, done.work.used()] {
+        let s = synth_with_memo(8, p.clone(), budget, true);
+        assert_eq!(s.work.used() + s.left, budget);
+        assert_eq!(s.work.used(), [Expand, Generate, Residual, Translate, Verify, Memo, Bound, Lower]
+            .iter().map(|&k| s.work.count(k)).sum::<usize>());
+        assert_eq!(s.incomplete, budget < done.work.used());
+        assert_eq!(s.work, synth_with_memo(8, p.clone(), budget, true).work);
+        if s.incomplete { assert_eq!(s.meets_limit(0), Outcome::Exhausted); }
+    }
+    let s = synth(32, vec![Op::Mov(42)], 100000);
+    assert_eq!(s.outcome, Outcome::Heuristic);
+    assert_eq!(s.meets_limit(0), Outcome::Heuristic);
+}

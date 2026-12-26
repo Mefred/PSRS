@@ -1,4 +1,4 @@
-use crate::Affine;
+use crate::{Affine,work::{Work,Outcome,Kind::*}};
 #[derive(Clone, Copy)]
 struct ResidualStep { shift:u32, inverse:u64, offset:u64 }
 const fn odd_inverse(odd:u64)->u64 {
@@ -64,6 +64,7 @@ fn slot(k:(u32,u64,u64))->usize {
 // Fixed EAX input/output, low 1..32 bits demanded, flags dead.
 // This experimental grammar is deliberately finite.
 #[derive(Clone, Copy, Debug)]
+#[derive(PartialEq, Eq)]
 pub enum Op { Add(i8), Mul(i8), Shift(u8), Neg, Zero, Inc, Dec, Not, Lea3, Lea5, Lea9, AddWide(i32), MulWide(i32), Mov(u32), LeaDisp(u8,i8) }
 impl Op {
     pub const fn affine(self) -> Affine {
@@ -111,32 +112,64 @@ pub fn identity(w:u32)->Affine {
     if w==0 { Affine{a:0,b:0} } else { Affine{a:1,b:0}.project(w) }
 }
 pub fn cost(p:&[Op])->usize { p.iter().map(|o|o.len()).sum() }
-pub struct Search { pub left:usize, pub incomplete:bool, pub best:Vec<Op>, pub transitions:usize, pub rejected:usize, pub visited:usize, best_cost:usize, seen:[Option<Entry>;MEMO_SLOTS], memo:bool, pub dominated:usize }
+pub struct Search {
+    pub left:usize, pub incomplete:bool, pub best:Vec<Op>,
+    pub transitions:usize, pub rejected:usize, pub visited:usize,
+    pub work: Work, pub outcome: Outcome,
+    best_cost:usize, seen:[Option<Entry>;MEMO_SLOTS], memo:bool, pub dominated:usize
+}
 impl Search {
+    /// Size-constrained query. Infeasibility requires a completed proof
+    /// over OPS with an incumbent belonging to that same grammar.
+    pub fn meets_limit(&self,bytes:usize)->Outcome {
+        if self.outcome==Outcome::Optimal && self.best_cost>bytes {
+            Outcome::Infeasible
+        } else {self.outcome}
+    }
+
+    fn start(best:Vec<Op>,budget:usize,memo:bool)->Self{
+        Self{best_cost:cost(&best),best,left:budget,incomplete:false,transitions:0,rejected:0,
+             visited:0,seen:[None;MEMO_SLOTS],memo,dominated:0,work:Work::new(budget),outcome:Outcome::Heuristic}
+    }
+    fn finish(mut self,w:u32,target:Affine,exact:bool)->Self{
+        self.left=self.work.remaining();
+        self.incomplete=self.work.exhausted();
+        self.outcome=if self.incomplete{Outcome::Exhausted}else if exact{Outcome::Optimal}else{Outcome::Heuristic};
+        // Mandatory validation of the returned program, including at budget zero.
+        assert_eq!(self.best.iter().fold(identity(w),|v,o|compose(o.affine(),v,w)),target);
+        self
+    }
     fn visit(&mut self,w:u32,target:Affine,used:usize,path:&mut Vec<Op>) {
+        if !self.work.take(Expand,1){return}
         self.visited+=1;
         if target==identity(w) {
-            if used<self.best_cost { self.best=path.iter().rev().copied().collect(); self.best_cost=used; }
+            if used<self.best_cost && self.work.take(Verify,path.len()) {
+                self.best=path.iter().rev().copied().collect(); self.best_cost=used;
+            }
             return;
         }
+        if !self.work.take(Bound,1)||used+2>=self.best_cost{return}
         let key=(w,target.a,target.b);
-        if self.memo && self.seen[slot(key)].is_some_and(|(k,old)|k==key && old<=used) { self.dominated+=1; return; }
-        // Only record a state after complete exploration. Incomplete states
-        // must never be used as proofs of infeasibility.
+        if self.memo {
+            if !self.work.take(Memo,1){return}
+            if self.seen[slot(key)].is_some_and(|(k,old)|k==key && old<=used) { self.dominated+=1; return; }
+        }
         for (i,&op) in OPS.iter().enumerate() {
+            if !self.work.take(Generate,1){return}
             if !ACTIVE[i] {continue;}
             let c=op.len();
             if used+c>=self.best_cost { continue; }
-            if self.left==0 { self.incomplete=true; return; }
-            self.left-=1;
+            if !self.work.take(Residual,1){return}
             self.transitions+=1;
             let Some((n,residual))=STEPS[i].apply(w,target) else {self.rejected+=1; continue};
             path.push(op);
             self.visit(n,residual,used+c,path);
             path.pop();
-            if self.incomplete { return; }
+            if self.work.exhausted() { return; }
         }
-        if self.memo { self.seen[slot(key)]=Some((key,used)); }
+        // Same demanded width and residual imply identical continuations in
+        // this one-register, flags-dead grammar. Never cache interrupted work.
+        if self.memo && self.work.take(Memo,1) { self.seen[slot(key)]=Some((key,used)); }
     }
 }
 pub fn synth(w:u32,baseline:Vec<Op>,budget:usize)->Search {
@@ -148,11 +181,12 @@ pub fn synth_with_memo(w:u32,baseline:Vec<Op>,budget:usize,memo:bool)->Search {
     assert!(baseline.len() <= 32);
     assert!(baseline.iter().all(|o| match o { Op::Shift(s) => (1..=31).contains(s), Op::LeaDisp(s,_)=>*s<=3, _ => true }));
     let target=baseline.iter().fold(identity(w),|v,o|compose(o.affine(),v,w));
-    let best_cost=cost(&baseline);
-    let mut s=Search{left:budget,incomplete:false,best:baseline,transitions:0,rejected:0,visited:0,best_cost,seen:[None;MEMO_SLOTS],memo,dominated:0};
-    s.visit(w,target,0,&mut Vec::new());
-    assert_eq!(s.best.iter().fold(identity(w),|v,o|compose(o.affine(),v,w)),target);
-    s
+    let exact=baseline.iter().all(|op|OPS.contains(op));
+    let mut s=Search::start(baseline,budget,memo);
+    if target==identity(w){s.best.clear();s.best_cost=0;}
+    else{s.visit(w,target,0,&mut Vec::new());}
+    s.finish(w,target,exact)
+
 }
 
 #[cfg(test)]
@@ -231,24 +265,30 @@ mod derived_tests {
 /// Admissible lower bound for the affine instruction grammar, including
 /// derived immediate instructions. Not a bound for unrestricted x86.
 pub fn lower_bound(w:u32,f:Affine)->usize {
-    if f==identity(w){return 0}
+    metered_bound(w,f,&mut Work::new(usize::MAX)).unwrap()
+}
+fn metered_bound(w:u32,f:Affine,work:&mut Work)->Option<usize> {
+    if f==identity(w){return Some(0)}
     // A sequence shorter than four bytes must be a single instruction.
     // Check all two-byte forms, then all possible three-byte forms
     // algebraically, without enumerating their immediate operands.
     for op in [Op::Zero,Op::Neg,Op::Inc,Op::Dec,Op::Not,Op::Shift(1)] {
-        if op.affine().project(w)==f{return 2}
+        if !work.take(Bound,1){return None}
+        if op.affine().project(w)==f{return Some(2)}
     }
+    if !work.take(Bound,2){return None}
     let signed=|v:u64| ((v << (64-w)) as i64 >> (64-w)) as i32;
     if (f.a==1 && i8::try_from(signed(f.b)).is_ok()) ||
-       (f.b==0 && (i8::try_from(signed(f.a)).is_ok() || f.a.is_power_of_two() || [3,5,9].contains(&f.a))) {return 3}
-    if [2,3,5,9].iter().any(|&a| (a & ((1u64<<w)-1))==f.a) && i8::try_from(signed(f.b)).is_ok(){return 4}
+       (f.b==0 && (i8::try_from(signed(f.a)).is_ok() || f.a.is_power_of_two() || [3,5,9].contains(&f.a))) {return Some(3)}
+    if [2,3,5,9].iter().any(|&a| (a & ((1u64<<w)-1))==f.a) && i8::try_from(signed(f.b)).is_ok(){return Some(4)}
     // Remaining four-byte forms are two two-byte instructions.
     // If neither composition matches, five bytes is an admissible bound.
     let short=[Op::Zero,Op::Neg,Op::Inc,Op::Dec,Op::Not,Op::Shift(1)];
     for a in short {for b in short {
-        if compose(b.affine(),a.affine(),w)==f{return 4}
+        if !work.take(Bound,1){return None}
+        if compose(b.affine(),a.affine(),w)==f{return Some(4)}
     }}
-    5
+    Some(5)
 }
 
 /** Dynamic constructive completion at each residual state.
@@ -258,20 +298,22 @@ pub fn lower_bound(w:u32,f:Affine)->usize {
 pub fn synth_dynamic(w:u32,target:Affine,budget:usize)->Search {
     let baseline=derive(w,target);
     let target=target.project(w);
-    let mut s=Search{left:budget,incomplete:false,best_cost:cost(&baseline),best:baseline,transitions:0,rejected:0,visited:0,seen:[None;MEMO_SLOTS],memo:false,dominated:0};
+    let mut s=Search::start(baseline,budget,false);
     fn visit(s:&mut Search,w:u32,f:Affine,used:usize,path:&mut Vec<Op>) {
+        if !s.work.take(Expand,1){return}
         s.visited+=1;
         if f==identity(w) {
-            if used<s.best_cost {s.best=path.iter().rev().copied().collect();s.best_cost=used;}
+            if used<s.best_cost && s.work.take(Verify,path.len()) {s.best=path.iter().rev().copied().collect();s.best_cost=used;}
             return
         }
-        if used+lower_bound(w,f)>=s.best_cost{return}
+        let Some(bound)=metered_bound(w,f,&mut s.work) else{return};
+        if used+bound>=s.best_cost{return}
         // Charge constructive completion separately from fixed transitions.
-        if s.left==0 {s.incomplete=true;return}
-        s.left-=1;s.transitions+=1;
+        if !s.work.take(Generate,5)||!s.work.take(Verify,2){return}
+        s.transitions+=1;
         let prefix=derive(w,f);
         let c=used+cost(&prefix);
-        if c<s.best_cost {
+        if c<s.best_cost && s.work.take(Verify,path.len()+prefix.len()+1) {
             s.best=prefix.into_iter().chain(path.iter().rev().copied()).collect();
             s.best_cost=c;
         }
@@ -282,11 +324,11 @@ pub fn synth_dynamic(w:u32,target:Affine,budget:usize)->Search {
             let op=match signed {1=>Op::Inc,-1=>Op::Dec,
                 _=>if let Ok(k)=i8::try_from(signed){Op::Add(k)}else{Op::AddWide(signed)}};
             if used+op.len()+2<s.best_cost {
-                if s.left==0 {s.incomplete=true;return}
-                s.left-=1;s.transitions+=1;
+                if !s.work.take(Residual,1)||!s.work.take(Generate,5)||!s.work.take(Verify,2){return}
+                s.transitions+=1;
                 let prefix=derive(w,Affine{a:f.a,b:0});
                 let c=used+op.len()+cost(&prefix);
-                if c<s.best_cost {
+                if c<s.best_cost && s.work.take(Verify,path.len()+prefix.len()+1) {
                     s.best=prefix.into_iter().chain(std::iter::once(op)).chain(path.iter().rev().copied()).collect();
                     s.best_cost=c;
                 }
@@ -296,14 +338,15 @@ pub fn synth_dynamic(w:u32,target:Affine,budget:usize)->Search {
         // the coefficient modulo the demanded width. Try the canonical
         // preimage, and its signed representative through derive().
         if f.a!=0 && f.a!=1 {
+            if !s.work.take(Generate,5)||!s.work.take(Verify,2){return}
             let op=derive(w,Affine{a:f.a,b:0})[0];
             if used+op.len()+2<s.best_cost {
-                if s.left==0 {s.incomplete=true;return}
-                s.left-=1;s.transitions+=1;
+                if !s.work.take(Residual,1)||!s.work.take(Generate,5)||!s.work.take(Verify,2){return}
+                s.transitions+=1;
                 if let Some((n,r))=ResidualStep::new(op.affine()).apply(w,f) {
                     let prefix=if n==0 {Vec::new()}else{derive(n,r)};
                     let c=used+op.len()+cost(&prefix);
-                    if c<s.best_cost {
+                    if c<s.best_cost && s.work.take(Verify,path.len()+prefix.len()+1) {
                         s.best=prefix.into_iter().chain(std::iter::once(op)).chain(path.iter().rev().copied()).collect();
                         s.best_cost=c;
                     }
@@ -313,18 +356,18 @@ pub fn synth_dynamic(w:u32,target:Affine,budget:usize)->Search {
         // Every nonidentity continuation needs at least one two-byte instruction.
         if used+2>=s.best_cost{return}
         for (i,&op) in OPS.iter().enumerate() {
+            if !s.work.take(Generate,1){return}
             if !ACTIVE[i] || used+op.len()>=s.best_cost {continue}
-            if s.left==0 {s.incomplete=true;return}
-            s.left-=1;s.transitions+=1;
+            if !s.work.take(Residual,1){return}
+            s.transitions+=1;
             if let Some((n,r))=STEPS[i].apply(w,f) {
                 path.push(op);visit(s,n,r,used+op.len(),path);path.pop();
-                if s.incomplete{return}
+                if s.work.exhausted(){return}
             }else{s.rejected+=1;}
         }
     }
     visit(&mut s,w,target,0,&mut Vec::new());
-    assert_eq!(s.best.iter().fold(identity(w),|v,o|compose(o.affine(),v,w)),target);
-    s
+    s.finish(w,target,false)
 }
 #[cfg(test)]
 mod dynamic_tests {
