@@ -86,9 +86,11 @@ pub mod register;
 
 pub mod region;
 
+mod semantic;
 pub mod wide {
     //! Full-width affine SysV x86-64 synthesis, modulo 2^64.
     use super::{Affine,preimage};
+    pub mod regions;
     #[derive(Clone,Copy,Debug)]
     enum Op { Add(i32), Mul(i32), Shift(u8), Neg, Not }
     impl Op {
@@ -559,6 +561,9 @@ pub mod wide {
     /// Linear scan over SSA lifetimes. Arguments are copied from their
     /// fixed ABI registers; R11 is reserved for lowering; RAX/R10 hold live values.
     pub fn compile_ssa(program:&[Ssa])->Result<Vec<u8>,ProgramError>{
+        lower_ssa(program,false)
+    }
+    fn lower_ssa(program:&[Ssa],coalesce:bool)->Result<Vec<u8>,ProgramError>{
         if program.is_empty(){return Err(ProgramError::Empty)}
         let n=program.len();let mut last:Vec<usize>=(0..n).collect();
         for (i,&v) in program.iter().enumerate(){
@@ -577,6 +582,7 @@ pub mod wide {
         // Reclaim argument registers after their final ABI read. R11 is scratch.
         let regs=[0u8,10,7,6,2,1,8,9];
         let mut arg_last=[None;6];for (i,v) in program.iter().enumerate(){if let Ssa::Arg(a)=*v{arg_last[a as usize]=Some(i);}}
+        let mut swap=vec![false;n];
         let mut loc=Vec::with_capacity(n);let mut owners=[None;8];let mut slots=0usize;
         // Linked lists of spills expiring at each instruction. Avoid scanning
         // every occupied slot for every spill under high register pressure.
@@ -592,10 +598,26 @@ pub mod wide {
             }
             if matches!(program[i],Ssa::Const(_))&&!materialize[i]{loc.push(Location::Reg(11));continue}
             for owner in &mut owners{if owner.is_some_and(|j:usize|last[j]<i){*owner=None;}}
+            // Coalesce the final ABI read only. Until then that register
+            // is reserved, even across other occurrences of the argument.
+            if coalesce {
+                if let Ssa::Arg(a)=program[i] {
+                    let k=a as usize+2;
+                    if arg_last[k-2]==Some(i) && owners[k].is_none(){
+                        owners[k]=Some(i);loc.push(Location::Reg(regs[k]));continue
+                    }
+                }
+            }
             // Reuse a dying left operand in place. The right operand
             // remains readable, including when both operands alias.
-            if let Some((a,_))=program[i].operands(){
-                let left=program[i].immediate(program).map_or(a,|(src,_)|src);
+            if let Some((a,b))=program[i].operands(){
+                // Canonical SSA ordering can put a still-live operand first,
+                // or force an extra return move. Prefer a dying RAX.
+                let imm=program[i].immediate(program);
+                swap[i]=imm.is_none() && !matches!(program[i],Ssa::Sub(..))
+                    && last[b]==i && matches!(loc[b],Location::Reg(_))
+                    && (last[a]!=i || loc[b]==Location::Reg(0) || matches!(loc[a],Location::Stack(_)));
+                let left=imm.map_or(if swap[i]{b}else{a},|(src,_)|src);
                 if last[left]==i{if let Location::Reg(r)=loc[left]{
                     if r!=11{
                     let k=regs.iter().position(|&v|v==r).unwrap();
@@ -626,6 +648,7 @@ pub mod wide {
                 Ssa::Const(c)=>{if c==0{if dst>=8{p.push(0x45)}p.extend([0x31,0xc0|((dst&7)<<3)|(dst&7)]);}else if c<=u32::MAX as u64{if dst>=8{p.push(0x41)}p.push(0xb8|(dst&7));p.extend((c as u32).to_le_bytes());}else if c==c as i32 as i64 as u64{p.extend([0x48|(dst>>3),0xc7,0xc0|(dst&7)]);p.extend((c as u32).to_le_bytes());}else{p.extend([0x48|(dst>>3),0xb8|(dst&7)]);p.extend(c.to_le_bytes());}}
                 _=>{
                     let (a,b)=v.operands().unwrap();
+                    let (a,b)=if swap[i]{(b,a)}else{(a,b)};
                     // Immediate operands are legal only when the full
                     // 64-bit value equals the sign-extended encoding.
                     if let Some((src,c))=v.immediate(program){
@@ -802,10 +825,10 @@ pub mod wide {
     /// Optimize general SSA through dead-value elimination and affine
     /// recognition. Unsupported nonlinear expressions retain native SSA lowering.
     pub fn optimize_ssa(program:&[Ssa],budget:usize)->Result<Compilation,ProgramError>{
-        let baseline=compile_ssa(program)?;
-        let simplified=simplify_ssa(program);
-        let residual=simplify_ssa(&affine_subregions(&simplified));let program=&residual[..];
-        let n=program.len();let mut live=vec![false;n];live[n-1]=true;
+        Ok(regions::prepare(program)?.run(regions::Stage::Global,budget)?.compilation)
+    }
+    fn compact_ssa(program:&[Ssa],result:usize)->Vec<Ssa>{
+        let n=program.len();let mut live=vec![false;n];live[result]=true;
         for i in (0..n).rev(){if live[i]{if let Some((a,b))=program[i].operands(){live[a]=true;live[b]=true;}}}
         let mut remap=vec![0;n];let mut compact=Vec::new();
         for (i,&v) in program.iter().enumerate(){
@@ -816,10 +839,15 @@ pub mod wide {
                 Ssa::Mul(a,b)=>Ssa::Mul(remap[a],remap[b]),Ssa::And(a,b)=>Ssa::And(remap[a],remap[b]),
                 Ssa::Or(a,b)=>Ssa::Or(remap[a],remap[b]),Ssa::Xor(a,b)=>Ssa::Xor(remap[a],remap[b]),_=>v});
         }
-        let baseline_bytes=baseline.len();let mut bytes=compile_ssa(&compact)?;
+        compact
+    }
+    // Whole-expression recognition and direct lowering are part of the
+    // conventional incumbent. Never enter a nested legacy search here.
+    fn conventional(compact:&[Ssa],baseline:Vec<u8>)->Result<Compilation,ProgramError>{
+        let baseline_bytes=baseline.len();let mut bytes=compile_ssa(compact)?;
         if baseline.len()<bytes.len(){bytes=baseline;}
-        if let Some((arg,d))=recognize_routing(&compact){
-            if let Some((mut candidate,transitions))=synth_routing(&d,budget){
+        if let Some((arg,d))=recognize_routing(compact){
+            if let Some((mut candidate,transitions))=synth_routing(&d,0){
                 if arg!=0{
                     let r=[7u8,6,2,1,8,9][arg as usize];
                     let mut prefix=vec![0x48|((r>>3)<<2),0x89,0xc7|((r&7)<<3)];
@@ -830,7 +858,7 @@ pub mod wide {
             }
         }
         let mut affine:Vec<Value>=Vec::new();let mut constants:Vec<Option<u64>>=Vec::new();
-        for &v in &compact{
+        for &v in compact{
             let (op,c)=match v{
                 Ssa::Arg(a)=>(Value::Arg(a),None),Ssa::Const(c)=>(Value::Constant(c),Some(c)),
                 Ssa::Add(a,b)=>(Value::Add(a,b),constants[a].zip(constants[b]).map(|(a,b)|a.wrapping_add(b))),
@@ -840,7 +868,7 @@ pub mod wide {
             };
             affine.push(op);constants.push(c);
         }
-        let candidate=compile_program(&affine,budget)?;
+        let candidate=compile_program(&affine,0)?;
         if candidate.bytes.len()<bytes.len(){bytes=candidate.bytes;}
         Ok(Compilation{bytes,baseline_bytes,transitions:candidate.transitions})
     }
