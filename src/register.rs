@@ -1,4 +1,6 @@
 //! Linear observable demands over EAX, ECX, EDX, ESI and EDI.
+mod search;
+use crate::work::{Kind::*,Work};
 pub const N:usize=5;
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub struct Demand {pub coeff:[u32;N],pub constant:u32}
@@ -104,67 +106,9 @@ mod encoding_tests{
 /// Search backward from the output observation to the original entry
 /// observation, preserving all five possible incoming register values.
 pub fn synth(p:&[Op],budget:usize)->(Vec<Op>,usize){
-    let exit=Demand{coeff:[1,0,0,0,0],constant:0};
-    let target=p.iter().rev().fold(exit,|d,&o|d.before(o));
-    let mut best=eliminate_dead(p);
-    let mut best_cost=best.iter().map(|o|o.bytes().len()).sum::<usize>();
-    let mut grammar=Vec::new();
-    for d in 0..N {for s in 0..N {
-        if d!=s {grammar.push(Op::Mov(d,s));}
-        grammar.push(Op::Add(d,s));grammar.push(Op::Sub(d,s));
-        for scale in 0..4 {grammar.push(Op::Lea(d,d,s,scale,0));}
-    }}
-    // Derive direct LEA operands and constants from the entry demand.
-    // These candidates are exact one-instruction completions when
-    // their backward observation equals the target.
-    for b in 0..N {for i in 0..N {for scale in 0..4 {
-        let op=Op::Lea(0,b,i,scale,target.constant);
-        if exit.before(op)==target {grammar.insert(0,op);}
-    }}}
-    if target.coeff==[0;N]{grammar.insert(0,Op::Imm(0,target.constant));}
-    grammar.extend_from_slice(p);
-    let grammar:Vec<_>=grammar.into_iter().map(|o|(o,o.bytes().len())).collect();
-    let mut work=0;
-    let mut seen=std::collections::HashMap::new();
-    fn visit(d:Demand,target:Demand,g:&[(Op,usize)],path:&mut Vec<Op>,used:usize,best:&mut Vec<Op>,cost:&mut usize,work:&mut usize,budget:usize,seen:&mut std::collections::HashMap<Demand,usize>){
-        if d==target {if used<*cost {*cost=used;*best=path.iter().rev().copied().collect();}return}
-        if seen.get(&d).is_some_and(|&old|old<=used){return}
-        if seen.len()<4096 {seen.insert(d,used);}
-        if used+2>=*cost{return}
-        // Solve immediate operands from the current residual, not just the root.
-        for dreg in 0..N {
-            if d.coeff[dreg]==0 {continue}
-            if *work>=budget{return}
-            *work+=1;
-            if let Some(k)=crate::preimage(32,d.coeff[dreg] as u64,target.coeff[dreg] as u64){
-                let op=Op::Mul(dreg,k.base as u32);
-                let n=op.bytes().len();
-                if used+n<*cost && d.before(op)==target {
-                    *cost=used+n;*best=std::iter::once(op).chain(path.iter().rev().copied()).collect();
-                }
-            }
-            if *work>=budget{return}
-            *work+=1;
-            if let Some(k)=crate::preimage(32,d.coeff[dreg] as u64,target.constant.wrapping_sub(d.constant) as u64){
-                let op=Op::Imm(dreg,k.base as u32);
-                let n=op.bytes().len();
-                if used+n<*cost && d.before(op)==target {
-                    *cost=used+n;*best=std::iter::once(op).chain(path.iter().rev().copied()).collect();
-                }
-            }
-        }
-        for &(o,n) in g {
-            if used+n>=*cost {continue}
-            if *work>=budget{return}
-            *work+=1;
-            let q=d.before(o);
-            if q==d{continue}
-            path.push(o);visit(q,target,g,path,used+n,best,cost,work,budget,seen);path.pop();
-        }
-    }
-    visit(exit,target,&grammar,&mut Vec::new(),0,&mut best,&mut best_cost,&mut work,budget,&mut seen);
-    assert_eq!(best.iter().rev().fold(exit,|d,&o|d.before(o)),target);
-    (best,work)
+    let mut work=Work::new(budget);
+    let best=search::synth(p,&mut work);
+    (best,work.used())
 }
 #[cfg(test)]
 mod search_tests{
@@ -253,25 +197,29 @@ fn observations(c:RegionContract)->[Demand;N]{
 /// Exact dead-write elimination for any subset of live registers.
 /// Live flags are preserved through conservative flag-writing barriers.
 pub fn optimize_region(p:&[Op],c:RegionContract,budget:usize)->Result<(Vec<Op>,usize),RegionError>{
+    let mut meter=Work::new(budget);
+    let q=optimize_metered(p,c,&mut meter)?;
+    Ok((q,meter.used()))
+}
+pub fn optimize_metered(p:&[Op],c:RegionContract,meter:&mut Work)->Result<Vec<Op>,RegionError>{
     for &o in p{o.validate()?;}
     if c.flags_live{
         // Preserve every flag-writing instruction and its register inputs.
         // Optimize only flag-neutral stretches, with all registers live at
         // each barrier. This conservatively preserves even undefined flags.
-        let mut result=Vec::new();let mut start=0;let mut work=0;
+        let mut result=Vec::new();let mut start=0;
         for (i,&o) in p.iter().enumerate(){
             if matches!(o,Op::Add(..)|Op::Sub(..)|Op::Mul(..)){
-                let(q,w)=optimize_region(&p[start..i],RegionContract{live_out:[true;N],flags_live:false},budget-work)?;
+                let q=optimize_metered(&p[start..i],RegionContract{live_out:[true;N],flags_live:false},meter)?;
                 if q.iter().any(|o|matches!(o,Op::Add(..)|Op::Sub(..)|Op::Mul(..))){result.extend_from_slice(&p[start..i]);}else{result.extend(q);}
-                result.push(o);work+=w;start=i+1;
+                result.push(o);start=i+1;
             }
         }
-        let(q,w)=optimize_region(&p[start..],RegionContract{flags_live:false,..c},budget-work)?;
+        let q=optimize_metered(&p[start..],RegionContract{flags_live:false,..c},meter)?;
         if q.iter().any(|o|matches!(o,Op::Add(..)|Op::Sub(..)|Op::Mul(..))){result.extend_from_slice(&p[start..]);}else{result.extend(q);}
-        work+=w;
-        return Ok((result,work))
+        return Ok(result)
     }
-    if c.live_out==[true,false,false,false,false]{return Ok(synth(p,budget))}
+    if c.live_out==[true,false,false,false,false]{return Ok(search::synth(p,meter))}
     let exit=observations(c);
     let mut demand=exit;
     let mut kept=Vec::new();
@@ -282,11 +230,11 @@ pub fn optimize_region(p:&[Op],c:RegionContract,budget:usize)->Result<(Vec<Op>,u
     kept.reverse();
     // Try replacing adjacent pairs by a single instruction, checking
     // all downstream observations before accepting the replacement.
-    let mut work=0;
-    let mut i=kept.len();
+    let mut suffix=Vec::new();
     let mut downstream=exit;
-    while i>=2 && work<budget{
-        let end=i;
+    while kept.len()>=2 && meter.take(Expand,1) && meter.take(Residual,2*N)
+        && meter.take(Lower,2) && meter.take(Generate,1){
+        let end=kept.len();
         let a=kept[end-2];let b=kept[end-1];
         let target=downstream.map(|d|d.before(b).before(a));
         let cost=a.bytes().len()+b.bytes().len();
@@ -300,24 +248,25 @@ pub fn optimize_region(p:&[Op],c:RegionContract,budget:usize)->Result<(Vec<Op>,u
             _=>None
         };
         if let Some(o)=derived{
-            work+=1;
+            if !meter.take(Lower,1)||!meter.take(Verify,N){break}
             if o.bytes().len()<cost && downstream.map(|d|d.before(o))==target{candidate=Some(o);}
         }
         'outer: for dst in 0..N{for src in 0..N{
             if candidate.is_some(){break 'outer}
             for o in [Op::Mov(dst,src),Op::Add(dst,src),Op::Sub(dst,src)]{
-                if work>=budget{break 'outer}
-                work+=1;
+                if !meter.take(Generate,1){break 'outer}
+                if !meter.take(Lower,1)||!meter.take(Verify,N){break 'outer}
                 if o.bytes().len()<cost && downstream.map(|d|d.before(o))==target{
                     candidate=Some(o);break 'outer
                 }
             }
         }}
-        if let Some(o)=candidate{kept.splice(end-2..end,[o]);i-=1;}
-        else{downstream=downstream.map(|d|d.before(b));i-=1;}
+        if let Some(o)=candidate{kept.truncate(end-2);kept.push(o);}
+        else if meter.take(Residual,N){downstream=downstream.map(|d|d.before(b));suffix.push(kept.pop().unwrap());}else{break}
     }
+    kept.extend(suffix.into_iter().rev());
     assert_eq!(kept.iter().rev().fold(exit,|ds,&o|ds.map(|d|d.before(o))),demand);
-    Ok((kept,work))
+    Ok(kept)
 }
 #[cfg(test)]
 mod region_contract_tests{

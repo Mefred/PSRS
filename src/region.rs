@@ -1,6 +1,7 @@
 //! Compiler-facing abstract regions. Memory operations are opaque effects:
 //! no assumption of non-aliasing, non-faulting access, or dead stores.
 use crate::register::{self,Op,N,RegionContract,RegionError};
+use crate::work::Work;
 #[derive(Clone,Copy,Debug)]
 pub enum Inst {
     Pure(Op),
@@ -55,6 +56,11 @@ fn transfer(i:Inst,low:&mut [bool;N],high:&mut [bool;N],flags:&mut bool)->bool{
 /// Eliminate dead writes with full-width address liveness, then synthesize
 /// the final pure suffix. Live-out registers describe low 32 bits only.
 pub fn optimize(p:&[Inst],contract:RegionContract,budget:usize)->Result<(Vec<Inst>,usize),RegionError>{
+    let mut meter=Work::new(budget);
+    let q=optimize_metered(p,contract,&mut meter)?;
+    Ok((q,meter.used()))
+}
+fn optimize_metered(p:&[Inst],contract:RegionContract,meter:&mut Work)->Result<Vec<Inst>,RegionError>{
     // Full-width address liveness is separate from low-word liveness.
     // A 32-bit write defines the entire register (zero extends).
     for &i in p{validate_inst(i)?;}
@@ -71,9 +77,9 @@ pub fn optimize(p:&[Inst],contract:RegionContract,budget:usize)->Result<(Vec<Ins
     let prefix=kept.iter().rposition(|i|!matches!(i,Inst::Pure(_))).map_or(0,|i|i+1);
     let mut out=kept[..prefix].to_vec();
     let pending:Vec<_>=kept[prefix..].iter().map(|i|match *i{Inst::Pure(o)=>o,_=>unreachable!()}).collect();
-    let(q,work)=register::optimize_region(&pending,contract,budget)?;
+    let q=register::optimize_metered(&pending,contract,meter)?;
     out.extend(q.into_iter().map(Inst::Pure));
-    Ok((out,work))
+    Ok(out)
 
 }
 #[cfg(test)]
@@ -136,21 +142,21 @@ pub fn optimize_cfg(blocks:&[Block],exit:RegionContract,budget:usize)->Result<(V
             for &pred in &predecessors[i]{if !queued[pred]{queued[pred]=true;queue.push(pred);}}
         }
     }
-    let mut result=Vec::with_capacity(blocks.len());let mut work=0;
+    let mut result=Vec::with_capacity(blocks.len());let mut meter=Work::new(budget);
     for b in blocks{
         let (mut low,mut high,mut flags)=outgoing(b.terminator,&live);
         let contract=RegionContract{live_out:low,flags_live:flags};
-        let(q,w)=if high.iter().any(|&v|v){
+        let q=if high.iter().any(|&v|v){
             // Low-word synthesis cannot yet guarantee high-half outputs.
             let mut kept=Vec::new();
             for &i in b.instructions.iter().rev(){if transfer(i,&mut low,&mut high,&mut flags){kept.push(i);}}
-            kept.reverse();(kept,0)
+            kept.reverse();kept
         }else{
-            optimize(&b.instructions,contract,budget-work).map_err(CfgError::Region)?
+            optimize_metered(&b.instructions,contract,&mut meter).map_err(CfgError::Region)?
         };
-        result.push(Block{instructions:q,terminator:b.terminator});work+=w;
+        result.push(Block{instructions:q,terminator:b.terminator});
     }
-    Ok((result,work))
+    Ok((result,meter.used()))
 }
 #[test]
 fn cfg_preserves_edges_and_return_contract(){

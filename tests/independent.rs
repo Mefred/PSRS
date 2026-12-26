@@ -92,3 +92,30 @@ fn nested_expression_exhaustion() {
         }
     }
 }
+
+#[test]
+fn register_search_cannot_replenish_a_failed_reservation() {
+    use psrs::register::{optimize_metered, Op::*, RegionContract};
+    use psrs::work::Work;
+    let mut meter = Work::new(9);
+    let pair = [Mul(0, 7), Mul(0, 11)];
+    let mut c = RegionContract {
+        live_out: [true; 5],
+        flags_live: false,
+    };
+    optimize_metered(&pair, c, &mut meter).unwrap();
+    assert!(meter.exhausted());
+    let saved = meter.clone();
+    c.live_out = [true, false, false, false, false];
+    let q = optimize_metered(&pair, c, &mut meter).unwrap();
+    assert_eq!(meter, saved);
+    assert_eq!(q.len(), 2);
+    // A large region neither expands the grammar at zero budget nor
+    // permits an unbounded native recursion depth.
+    let p = vec![Add(0, 1); 100000];
+    for n in [0, 10000] {
+        let mut w = Work::new(n);
+        let _ = optimize_metered(&p, c, &mut w).unwrap();
+        assert!(w.used() <= n);
+    }
+}
