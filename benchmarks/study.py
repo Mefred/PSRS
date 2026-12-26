@@ -40,6 +40,12 @@ def sources(row):
     if name == "sum":
         return ("for (U i=0;i<y;i++) z+=((const U*)x)[i];return z;",
                 "for i in 0..y {z+=*((x as *const u64).add(i as usize));}z")
+    if name == "dot":
+        return ("U r=0;for(U i=0;i<y;i++) r+=((const U*)x)[i]*((const U*)z)[i];return r;",
+                "let mut r=0u64;for i in 0..y {r+=*((x as *const u64).add(i as usize))* *((z as *const u64).add(i as usize));}r")
+    if name == "wcslen":
+        return ("U n=0;while(((const uint32_t*)x)[n]) n++;return n;",
+                "let mut i=0;while *((x as *const u32).add(i))!=0{i+=1;}i as u64")
     if name == "distance":
         return ("return x<y?y-x:x-y;", "if x<y{y-x}else{x-y}")
     c, rust = [], []
@@ -65,18 +71,24 @@ def runner(inputs):
 #include <stdio.h>
 #include <time.h>
 typedef uint64_t U;
-static U a[64];
+static U a[64],b[64];
+static uint32_t chars[65];
 static U ns(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);
 return t.tv_sec*1000000000ULL+t.tv_nsec;}
 """
-    calls = ["int main(void){for(U i=0;i<64;i++) a[i]=i*0xcafef00dd15ea5e5ULL;"]
+    calls = ["int main(void){for(U i=0;i<64;i++) {a[i]=i*0xcafef00dd15ea5e5ULL;b[i]=~a[i];chars[i]=1+i;}"]
     for row in inputs:
         i = row["id"]
         head += f"extern U f{i}(U,U,U);\n"
         x = "(U)a" if row["family"] == "sum" else "(j*0x9e3779b97f4a7c15ULL)"
         y = "j%65" if row["family"] == "sum" else "(j*0x94d049bb133111ebULL)"
+        z = "~j"
+        if row["family"] == "dot":
+            x, y, z = "(U)a", "j%65", "(U)b"
+        elif row["family"] == "wcslen":
+            x = "(U)(chars+j%65)"
         calls.append(f"""{{U h=0,t=ns();for(U j=0;j<32768;j++)
-h=h*31+f{i}({x},{y},~j);
+h=h*31+f{i}({x},{y},{z});
 U d=ns()-t;printf("{i},%lu,%lu\\n",d,h);}}""")
     return head + "\n".join(calls) + "return 0;}"
 

@@ -149,6 +149,75 @@ fn function(name: &str) -> cfg::Function {
             ),
             block(&[W], vec![], Return(0)),
         ],
+        // Unit-stride reduction adapted from Netlib DDOT to modular u64.
+        "dot" => vec![
+            block(&[Ptr, W, Ptr], vec![I64(0)], Jump(edge(1, &[0, 1, 2, 3]))),
+            block(
+                &[Ptr, W, Ptr, W],
+                vec![I64(0), Compare(Cond::Eq, 1, 4)],
+                Branch {
+                    condition: 5,
+                    yes: edge(3, &[3]),
+                    no: edge(2, &[0, 1, 2, 3]),
+                },
+            ),
+            block(
+                &[Ptr, W, Ptr, W],
+                vec![
+                    Load {
+                        base: 0,
+                        disp: 0,
+                        ty: W,
+                    },
+                    Load {
+                        base: 2,
+                        disp: 0,
+                        ty: W,
+                    },
+                    Binary(Mul, 4, 5),
+                    Binary(Add, 3, 6),
+                    I64(8),
+                    Offset { base: 0, bytes: 8 },
+                    Offset { base: 2, bytes: 8 },
+                    I64(1),
+                    Binary(Sub, 1, 11),
+                ],
+                Jump(edge(1, &[9, 12, 10, 7])),
+            ),
+            block(&[W], vec![], Return(0)),
+        ],
+        // musl wcslen scanning semantics with an explicit element counter.
+        "wcslen" => vec![
+            block(&[Ptr, W, W], vec![I64(0)], Jump(edge(1, &[0, 3]))),
+            block(
+                &[Ptr, W],
+                vec![
+                    Load {
+                        base: 0,
+                        disp: 0,
+                        ty: cfg::Type::I32,
+                    },
+                    I32(0),
+                    Compare(Cond::Eq, 2, 3),
+                ],
+                Branch {
+                    condition: 4,
+                    yes: edge(3, &[1]),
+                    no: edge(2, &[0, 1]),
+                },
+            ),
+            block(
+                &[Ptr, W],
+                vec![
+                    I64(4),
+                    Offset { base: 0, bytes: 2 },
+                    I64(1),
+                    Binary(Add, 1, 4),
+                ],
+                Jump(edge(1, &[3, 5])),
+            ),
+            block(&[W], vec![], Return(0)),
+        ],
         "distance" => vec![
             block(
                 &[W, W, W],
@@ -261,7 +330,7 @@ fn main() {
             id += 1;
         }
     }
-    for name in ["sum", "distance"] {
+    for name in ["sum", "distance", "dot", "wcslen"] {
         let f = function(name);
         if batch {
             assembly(id, &cfg::optimize(&f, BUDGET).unwrap().code.bytes)
