@@ -2,8 +2,9 @@
 //! Leaf IDs name arbitrary values, including products or effectful results.
 //! A cut is a function of *independent* leaves, so aliasing them is safe.
 use crate::{
-    mask, preimage,
+    mask,
     work::{Kind::*, Work},
+    Quotient,
 };
 
 pub(crate) const EMPTY: usize = usize::MAX;
@@ -49,12 +50,16 @@ impl Linear {
     /// Signed representatives often fit a short immediate. The verification
     /// is forward multiplication in the original demanded ring.
     pub fn residual(self, width: u32, s: u64, work: &mut Work) -> Option<Self> {
+        if !work.take(Residual, 1) {
+            return None;
+        }
+        let q = Quotient::new(width, s);
         let mut g = self;
         for v in &mut g.k {
             if !work.take(Residual, 1) {
                 return None;
             }
-            let c = preimage(width, s, *v)?;
+            let c = q.solve(*v)?;
             *v = if c.fixed_bits == 0 {
                 0
             } else {

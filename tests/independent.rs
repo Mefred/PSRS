@@ -1,0 +1,94 @@
+//! Forward oracle on complete truth tables. No symbolic multiplication,
+//! preimage solving, affine composition or optimizer cost model is used.
+use psrs::{
+    synthesis::{synth_with_memo, OPS},
+    wide::{expression_report, Bit, Expression},
+    work::{Kind, Outcome},
+    Affine,
+};
+use std::collections::HashMap;
+fn execute(bytes: &[u8], x: u8, mask: u8) -> u8 {
+    let y = match bytes {
+        [0x31, 0xc0] => 0,
+        [0xf7, 0xd8] => x.wrapping_neg(),
+        [0xf7, 0xd0] => !x,
+        [0xd1, 0xe0] => x << 1,
+        [0xc1, 0xe0, k] => x << k,
+        [0x83, 0xc0, k] => x.wrapping_add(*k),
+        [0x6b, 0xc0, k] => x.wrapping_mul(*k),
+        [0xff, 0xc0] => x.wrapping_add(1),
+        [0xff, 0xc8] => x.wrapping_sub(1),
+        [0x8d, 4, sib] if sib & 63 == 0 => x.wrapping_add(x << (sib >> 6)),
+        _ => panic!("unexpected instruction {bytes:x?}"),
+    };
+    y & mask
+}
+#[test]
+fn bounded_truth_tables() {
+    for w in 1..=6 {
+        let mask = (1u8 << w) - 1;
+        let id: Vec<_> = (0..=mask).collect();
+        let mut levels = vec![vec![]; 10];
+        levels[0].push((id.clone(), vec![]));
+        let mut seen = HashMap::new();
+        for cost in 0..levels.len() {
+            for (table, path) in std::mem::take(&mut levels[cost]) {
+                if seen.contains_key(&table) {
+                    continue;
+                }
+                seen.insert(table.clone(), cost);
+                let result = synth_with_memo(w, path.clone(), 100000, true);
+                assert_eq!(result.outcome, Outcome::Optimal);
+                let mut actual = id.clone();
+                let mut size = 0;
+                for op in result.best {
+                    let code = op.bytes();
+                    size += code.len();
+                    for x in &mut actual {
+                        *x = execute(&code, *x, mask)
+                    }
+                }
+                assert_eq!(table, actual);
+                assert_eq!(size, cost);
+                for &op in OPS {
+                    let bytes = op.bytes();
+                    let n = cost + bytes.len();
+                    if n >= levels.len() {
+                        continue;
+                    }
+                    let t = table.iter().map(|&x| execute(&bytes, x, mask)).collect();
+                    let mut q = path.clone();
+                    q.push(op);
+                    levels[n].push((t, q))
+                }
+            }
+        }
+    }
+}
+#[test]
+fn nested_expression_exhaustion() {
+    let d = std::array::from_fn(|i| Bit::Input(((7 - i / 8) * 8 + i % 8) as u8, true));
+    let f = Affine {
+        a: 3 << 40,
+        b: 7 << 40,
+    };
+    for e in [
+        Expression::Routing(d),
+        Expression::Mixed(f, d),
+        Expression::Affine(f),
+    ] {
+        let mut last = usize::MAX;
+        for n in [0, 1, 32, 64, 100, 512, 1024, 4096, 500000, usize::MAX] {
+            let r = expression_report(&e, n).unwrap();
+            assert_eq!(r, expression_report(&e, n).unwrap());
+            assert!(r.work.used() <= n);
+            assert_eq!(r.outcome == Outcome::Exhausted, r.work.exhausted());
+            assert!(r.compilation.bytes.len() <= last);
+            last = r.compilation.bytes.len();
+            if n == usize::MAX {
+                assert!(r.work.count(Kind::Verify) > 0);
+                assert_eq!(r.outcome, Outcome::Heuristic);
+            }
+        }
+    }
+}

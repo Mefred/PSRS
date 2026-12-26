@@ -1,4 +1,4 @@
-//! Initial affine residual algebra. No external dependencies.
+//! Partial semantic residual synthesis. No external dependencies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Congruence {
     /// All solutions are base + k * 2^fixed_bits modulo 2^width.
@@ -10,20 +10,34 @@ fn mask(w: u32) -> u64 {
 }
 /// Solve s*z = a modulo 2^width, retaining every preimage.
 pub fn preimage(width: u32, s: u64, a: u64) -> Option<Congruence> {
-    assert!((1..=64).contains(&width));
-    let s = s & mask(width);
-    let a = a & mask(width);
-    let t = s.trailing_zeros().min(width);
-    if a & mask(t) != 0 { return None; }
-    let n = width - t;
-    if n == 0 { return Some(Congruence { base: 0, fixed_bits: 0 }); }
-    let odd = s >> t;
-    // Newton lifting: each iteration doubles the number of correct bits.
-    let mut inv = 1u64;
-    for _ in 0..6 {
-        inv = inv.wrapping_mul(2u64.wrapping_sub(odd.wrapping_mul(inv)));
+    Quotient::new(width,s).solve(a)
+}
+/// One inverse per suffix, shared across every coefficient and the offset.
+struct Quotient { shift:u32, fixed:u32, inverse:u64 }
+impl Quotient {
+    fn new(width:u32,s:u64)->Self{
+        assert!((1..=64).contains(&width));
+        let shift=s.trailing_zeros().min(width);
+        let fixed=width-shift;
+        let mut inverse=1u64;
+        if fixed!=0 {
+            let odd=s>>shift;
+            // Newton lifting doubles the number of correct low bits.
+            if odd!=1{
+                let mut precision=1;
+                while precision<fixed{
+                    inverse=inverse.wrapping_mul(2u64.wrapping_sub(odd.wrapping_mul(inverse)));
+                    precision*=2;
+                }
+            }
+        }
+        Self{shift,fixed,inverse}
     }
-    Some(Congruence { base: (a >> t).wrapping_mul(inv) & mask(n), fixed_bits: n })
+    fn solve(&self,a:u64)->Option<Congruence>{
+        if a & mask(self.shift)!=0{return None}
+        let base=if self.fixed==0{0}else{(a>>self.shift).wrapping_mul(self.inverse)&mask(self.fixed)};
+        Some(Congruence{base,fixed_bits:self.fixed})
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Affine { pub a: u64, pub b: u64 }
@@ -33,7 +47,8 @@ impl Affine {
         Self { a: self.a & mask(width), b: self.b & mask(width) }
     }
     pub fn residual(self, width: u32, step: Self) -> Option<(Congruence, Congruence)> {
-        Some((preimage(width, step.a, self.a)?, preimage(width, step.a, self.b.wrapping_sub(step.b))?))
+        let q=Quotient::new(width,step.a);
+        Some((q.solve(self.a)?,q.solve(self.b.wrapping_sub(step.b))?))
     }
 }
 #[cfg(test)]
@@ -89,7 +104,9 @@ pub mod region;
 mod semantic;
 pub mod wide {
     //! Full-width affine SysV x86-64 synthesis, modulo 2^64.
-    use super::{Affine,preimage};
+    use super::Affine;
+    mod search;
+    pub use search::{compile,compile2,compile_mixed,synth_routing,compile_expression,expression_report,ExpressionReport};
     pub mod regions;
     #[derive(Clone,Copy,Debug)]
     enum Op { Add(i32), Mul(i32), Shift(u8), Neg, Not }
@@ -163,46 +180,6 @@ pub mod wide {
             for q in candidates{if q.len()<p.len(){p=q;}}
         }
         p
-    }
-    /// Bounded depth-three residual search. Each attempted suffix costs one
-    /// transition; direct lowering is always available. Flags are dead.
-    pub fn compile(f:Affine,budget:usize)->(Vec<u8>,usize){
-        let mut best=direct(f);let mut work=0;
-        // Constructive suffixes first: derive shifts and odd factors
-        // from the target instead of enumerating irrelevant shifts.
-        fn suffixes(f:Affine)->Vec<Op>{
-            let mut ops=Vec::new();
-            let shift=(f.a|f.b).trailing_zeros().min(63);
-            for k in (1..=shift).rev(){ops.push(Op::Shift(k as u8));}
-            ops.extend([Op::Neg,Op::Not]);
-            for k in [3,5,7,9,11,13,17,23,31,63,127,-3,-5,-7]{ops.push(Op::Mul(k));}
-            if let Ok(k)=i32::try_from(f.b as i64){if k!=0{ops.push(Op::Add(k));}}
-            for k in [-128,-1,1,127]{ops.push(Op::Add(k));}
-            ops
-        }
-        fn search(f:Affine,tail:&[u8],depth:u8,budget:usize,work:&mut usize,best:&mut Vec<u8>){
-            if depth==0||tail.len()+2>=best.len(){return}
-            for o in suffixes(f){
-                if *work>=budget{return}
-                *work+=1;
-                let step=o.affine();
-                let Some(a)=preimage(64,step.a,f.a) else{continue};
-                let Some(b)=preimage(64,step.a,f.b.wrapping_sub(step.b)) else{continue};
-                let g=Affine{a:a.base,b:b.base};
-                if g==f{continue}
-                assert_eq!(step.a.wrapping_mul(g.a),f.a);
-                assert_eq!(step.a.wrapping_mul(g.b).wrapping_add(step.b),f.b);
-                let mut suffix=o.bytes();suffix.extend(tail);
-                if suffix.len()+2>=best.len(){continue}
-                let mut p=direct(g);p.extend(&suffix);
-                if p.len()<best.len(){*best=p;}
-                // Restrict deeper exploration to residuals that reduce
-                // direct encoding cost; no unbounded search.
-                if direct(g).len()<direct(f).len(){search(g,&suffix,depth-1,budget,work,best);}
-            }
-        }
-        search(f,&[],3,budget,&mut work,&mut best);
-        best.push(0xc3);(best,work)
     }
     #[test]
     fn wide_lea_and_imul(){
@@ -339,92 +316,13 @@ pub mod wide {
         let mut step=id;step[1]=step[0];
         assert!(routing_residual(&id,&step).is_none());
     }
-    /// Bounded backward routing synthesis. The generic constructive
-    /// realization is the incumbent; suffixes preserve the full demand.
-    pub fn synth_routing(demand:&[Bit;64],budget:usize)->Option<(Vec<u8>,usize)>{
-        let mut best=compile_routing(demand)?;let mut work=0;
-        if budget==0{return Some((best,0))}
-        fn candidate(i:usize)->([Bit;64],Vec<u8>){
-            if i==0{return (std::array::from_fn(|j|Bit::Input(j as u8,true)),vec![0x48,0xf7,0xd0])}
-            if i==1{return (std::array::from_fn(|j|Bit::Input(((7-j/8)*8+j%8) as u8,false)),vec![0x48,0x0f,0xc8])}
-            let kind=(i-2)/63;let k=(i-2)%63+1;
-            let map=std::array::from_fn(|j|match kind{
-                0=>Bit::Input(((j+64-k)%64) as u8,false),
-                1=>if j>=k{Bit::Input((j-k) as u8,false)}else{Bit::Zero},
-                _=>if j+k<64{Bit::Input((j+k) as u8,false)}else{Bit::Zero},
-            });
-            let (m,r)=match kind{0=>if k<=32{(0xc0,k)}else{(0xc8,64-k)},1=>(0xe0,k),_=>(0xe8,k)};
-            let bytes=if r==1{vec![0x48,0xd1,m]}else{vec![0x48,0xc1,m,r as u8]};
-            (map,bytes)
-        }
-        // First examine all one-step candidates within budget. Only then
-        // deepen promising residuals, preserving shallow search coverage.
-        let mut frontier=Vec::new();
-        for i in 0..191{
-            if work==budget{break}work+=1;
-            let (map,bytes)=candidate(i);
-            let Some(res)=routing_residual(demand,&map) else{continue};
-            let actual=compose_routing(&map,&res)?;
-            assert!(actual.iter().zip(demand).all(|(a,d)|*d==Bit::Any||a==d));
-            let mut p=compile_routing(&res)?;let cost=p.len();p.pop();p.extend(&bytes);p.push(0xc3);
-            if p.len()<best.len(){best=p;}
-            if res!=*demand&&cost<best.len(){frontier.push((cost,res,bytes));}
-        }
-        frontier.sort_by_key(|x|x.0);
-        for (_,d,tail) in frontier{
-            if work==budget{break}
-            if tail.len()+4>=best.len(){continue}
-            for i in 0..191{
-                if work==budget{break}work+=1;
-                let (map,bytes)=candidate(i);
-                let Some(res)=routing_residual(&d,&map) else{continue};
-                let actual=compose_routing(&map,&res)?;
-                assert!(actual.iter().zip(d).all(|(a,b)|b==Bit::Any||*a==b));
-                let mut p=compile_routing(&res)?;p.pop();p.extend(bytes);p.extend(&tail);p.push(0xc3);
-                if p.len()<best.len(){best=p;}
-            }
-        }
-        Some((best,work))
-    }
     #[test]
     fn wide_routing_synthesis(){
         let d=std::array::from_fn(|i|Bit::Input(((7-i/8)*8+i%8) as u8,true));
-        let (p,w)=synth_routing(&d,2).unwrap();
-        assert_eq!(p.len(),10);assert_eq!(w,2);
+        let (p,w)=synth_routing(&d,1024).unwrap();
+        assert_eq!(p.len(),10);assert!(w<=1024);
+        assert_eq!(synth_routing(&d,2).unwrap().0,compile_routing(&d).unwrap());
         assert!(p.len()<=compile_routing(&d).unwrap().len());
-    }
-    /// Compose a full-width affine transform followed by a bit routing
-    /// transform. Preserve RDI for the routing stage via a register move.
-    pub fn compile_mixed(f:Affine,d:&[Bit;64],budget:usize)->Option<(Vec<u8>,usize)>{
-        let (mut p,w)=compile(f,budget/2);
-        let (q,v)=synth_routing(d,budget-w)?;
-        // Constant and identity routing permit eliminating a whole stage.
-        if d.iter().all(|b|!matches!(b,Bit::Input(..))){
-            return Some((compile_routing(d)?,w+v))
-        }
-        if d.iter().enumerate().all(|(i,b)|*b==Bit::Any||*b==Bit::Input(i as u8,false)){
-            return Some((p,w+v))
-        }
-        p.pop();p.extend([0x48,0x89,0xc7]);p.extend(q);
-        // Bridge carry-free affine maps into the routing domain.
-        // For a power-of-two coefficient and an offset below that
-        // power, addition cannot carry into any input-dependent bit.
-        let bridge=if f.a==0{
-            Some(std::array::from_fn(|i|if (f.b>>i)&1==0{Bit::Zero}else{Bit::One}))
-        }else if f.a.is_power_of_two()&&f.b<f.a{
-            let k=f.a.trailing_zeros() as usize;
-            Some(std::array::from_fn(|i|if i>=k{Bit::Input((i-k) as u8,false)}else if (f.b>>i)&1==0{Bit::Zero}else{Bit::One}))
-        }else if f.a==u64::MAX&&f.b==u64::MAX{
-            Some(std::array::from_fn(|i|Bit::Input(i as u8,true)))
-        }else{None};
-        let mut work=w+v;
-        if let Some(inner)=bridge{
-            let composed=compose_routing(d,&inner)?;
-            let (candidate,used)=synth_routing(&composed,budget-work)?;
-            work+=used;
-            if candidate.len()<p.len(){p=candidate;}
-        }
-        Some((p,work))
     }
     #[test]
     fn wide_mixed_bridge(){
@@ -460,43 +358,7 @@ pub mod wide {
     /// is scratch; all argument registers remain available.
     pub fn compile_program(program:&[Value],budget:usize)->Result<Compilation,ProgramError>{
         let f=normalize_program(program)?;
-        if f[2..6].iter().all(|&k|k==0){
-            let target=Affine2{x:f[0],y:f[1],c:f[6]};
-            let baseline_bytes=compile2(target,0).0.len();
-            let (bytes,transitions)=compile2(target,budget);
-            return Ok(Compilation{bytes,baseline_bytes,transitions})
-        }
-        let mut best=direct6(f);let baseline_bytes=best.len()+1;
-        let mut work=0;
-        fn search(f:[u64;7],tail:&[u8],depth:u8,budget:usize,work:&mut usize,best:&mut Vec<u8>){
-            if depth==0||*work>=budget||tail.len()+2>=best.len(){return}
-            let baseline=direct6(f).len();
-            let mut ops=Vec::new();
-            let common=f.iter().fold(0,|a,&b|a|b);
-            for k in (1..=common.trailing_zeros().min(63)).rev(){ops.push(Op::Shift(k as u8));}
-            for k in [3,5,7,9,11,13,17,23,31,63,127,-3,-5,-7]{ops.push(Op::Mul(k));}
-            ops.extend([Op::Neg,Op::Not]);
-            if let Ok(k)=i32::try_from(f[6] as i64){if k!=0{ops.push(Op::Add(k));}}
-            for o in ops{
-                if *work>=budget{return}
-                *work+=1;
-                let step=o.affine();let mut g=[0u64;7];let mut valid=true;
-                for i in 0..7{
-                    let target=if i==6{f[i].wrapping_sub(step.b)}else{f[i]};
-                    match preimage(64,step.a,target){Some(r)=>g[i]=r.base,None=>{valid=false;break}}
-                }
-                if !valid||g==f{continue}
-                for i in 0..7{assert_eq!(g[i].wrapping_mul(step.a).wrapping_add(if i==6{step.b}else{0}),f[i]);}
-                let mut suffix=o.bytes();suffix.extend(tail);
-                if suffix.len()+2>=best.len(){continue}
-                let mut p=direct6(g);let cost=p.len();p.extend(&suffix);
-                if p.len()<best.len(){*best=p;}
-                if cost<baseline{search(g,&suffix,depth-1,budget,work,best);}
-            }
-        }
-        search(f,&[],3,budget,&mut work,&mut best);
-        best.push(0xc3);
-        Ok(Compilation{bytes:best,baseline_bytes,transitions:work})
+        Ok(search::program(f,budget))
     }
     fn direct6(f:[u64;7])->Vec<u8>{
         if f[2..6].iter().all(|&k|k==0){return direct2(Affine2{x:f[0],y:f[1],c:f[6]})}
@@ -909,23 +771,11 @@ pub mod wide {
     pub struct Compilation {
         pub bytes:Vec<u8>,
         pub baseline_bytes:usize,
+        /// Compatibility name. Full-width APIs now report work units.
         pub transitions:usize,
     }
     #[derive(Clone,Copy,Debug,PartialEq,Eq)]
     pub enum CompileError { InvalidRouting }
-    /// Unified entry point with a shared transition budget and explicit
-    /// error reporting. Output is a raw SysV x86-64 leaf function.
-    pub fn compile_expression(e:&Expression,budget:usize)->Result<Compilation,CompileError>{
-        let (baseline,bytes,transitions)=match e{
-            Expression::Affine(f)=>{let b=compile(*f,0).0;let(p,w)=compile(*f,budget);(b,p,w)}
-            Expression::Affine2(f)=>{let b=compile2(*f,0).0;let(p,w)=compile2(*f,budget);(b,p,w)}
-            Expression::Mixed(f,d)=>{let b=compile_mixed(*f,d,0).ok_or(CompileError::InvalidRouting)?.0;let(p,w)=compile_mixed(*f,d,budget).ok_or(CompileError::InvalidRouting)?;(b,p,w)}
-            Expression::Routing(d)=>{let b=compile_routing(d).ok_or(CompileError::InvalidRouting)?;let(p,w)=synth_routing(d,budget).ok_or(CompileError::InvalidRouting)?;(b,p,w)}
-        };
-        let baseline_bytes=baseline.len();
-        let bytes=if bytes.len()<=baseline_bytes{bytes}else{baseline};
-        Ok(Compilation{bytes,baseline_bytes,transitions})
-    }
     #[test]
     fn expression_contract(){
         let e=Expression::Affine2(Affine2{x:1,y:4,c:7});
@@ -971,38 +821,6 @@ pub mod wide {
             }
         }
         p
-    }
-    /// Exact modular residuals for two independent arguments.
-    pub fn compile2(f:Affine2,budget:usize)->(Vec<u8>,usize){
-        let mut best=direct2(f);let mut work=0;
-        fn search(f:Affine2,tail:&[u8],depth:u8,budget:usize,work:&mut usize,best:&mut Vec<u8>){
-            if depth==0||tail.len()+2>=best.len()||*work>=budget{return}
-            let baseline=direct2(f).len();
-            let mut ops=Vec::new();
-            for k in (1..=(f.x|f.y|f.c).trailing_zeros().min(63)).rev(){ops.push(Op::Shift(k as u8));}
-            for k in [3,5,7,9,11,13,17,23,31,63,127,-3,-5,-7]{ops.push(Op::Mul(k));}
-            ops.extend([Op::Neg,Op::Not]);
-            if let Ok(k)=i32::try_from(f.c as i64){if k!=0{ops.push(Op::Add(k));}}
-            for o in ops{
-                if *work>=budget{return}
-                *work+=1;let step=o.affine();
-                let Some(x)=preimage(64,step.a,f.x) else{continue};
-                let Some(y)=preimage(64,step.a,f.y) else{continue};
-                let Some(c)=preimage(64,step.a,f.c.wrapping_sub(step.b)) else{continue};
-                let g=Affine2{x:x.base,y:y.base,c:c.base};
-                if g==f{continue}
-                assert_eq!(g.x.wrapping_mul(step.a),f.x);
-                assert_eq!(g.y.wrapping_mul(step.a),f.y);
-                assert_eq!(g.c.wrapping_mul(step.a).wrapping_add(step.b),f.c);
-                let mut suffix=o.bytes();suffix.extend(tail);
-                if suffix.len()+2>=best.len(){continue}
-                let mut p=direct2(g);let cost=p.len();p.extend(&suffix);
-                if p.len()<best.len(){*best=p;}
-                if cost<baseline{search(g,&suffix,depth-1,budget,work,best);}
-            }
-        }
-        search(f,&[],3,budget,&mut work,&mut best);
-        best.push(0xc3);(best,work)
     }
     #[test]
     fn wide_two_inputs(){
