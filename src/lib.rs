@@ -1014,3 +1014,4 @@ pub mod wide {
 }
 pub mod work;
 pub mod function;
+pub mod rv64;
