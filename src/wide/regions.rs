@@ -130,7 +130,7 @@ fn discover(p: &[Ssa], uses: &[usize], mixed: bool, work: &mut Work) -> Option<V
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Plan {
+pub(crate) enum Plan {
     Affine { g: Linear, suffix: u64, mask: u64 },
     Bits { root: usize, keep: u64, flip: u64 },
 }
@@ -144,7 +144,7 @@ fn imm(p: &mut Vec<Ssa>, op: fn(usize, usize) -> Ssa, x: usize, c: u64) -> usize
 }
 impl Plan {
     // Count exactly the nodes allocated by emit, including immediates.
-    fn nodes(self) -> usize {
+    pub(crate) fn nodes(self) -> usize {
         match self {
             Self::Bits { keep, flip, .. } if keep != 0 => {
                 2 * usize::from(keep != u64::MAX) + 2 * usize::from(flip != 0)
@@ -163,7 +163,7 @@ impl Plan {
         }
     }
 
-    fn emit(self, p: &mut Vec<Ssa>, map: &[usize]) -> usize {
+    pub(crate) fn emit(self, p: &mut Vec<Ssa>, map: &[usize]) -> usize {
         match self {
             Self::Bits { root, keep, flip } => {
                 if keep == 0 {
@@ -244,7 +244,16 @@ struct Search<'a> {
     nodes: usize,
     report: Report,
 }
-impl Search<'_> {
+pub(crate) trait Sink {
+    type Error;
+    fn work(&mut self) -> &mut Work;
+    fn trial(&mut self, i: usize, plan: Plan) -> Result<(), Self::Error>;
+}
+impl Sink for Search<'_> {
+    type Error = ProgramError;
+    fn work(&mut self) -> &mut Work {
+        &mut self.report.work
+    }
     fn trial(&mut self, i: usize, plan: Plan) -> Result<(), ProgramError> {
         let r = &mut self.report;
         if !r.work.take(Memo, 1) || self.plans[i] == Some(plan) {
@@ -278,6 +287,8 @@ impl Search<'_> {
         }
         Ok(())
     }
+}
+impl Search<'_> {
     fn run(&mut self, stage: Stage) -> Result<(), ProgramError> {
         let p = self.p;
         if !self.report.work.take(Expand, p.len()) {
@@ -291,114 +302,7 @@ impl Search<'_> {
             }
         }
         self.plans = vec![None; p.len()];
-        let Some(mut facts) = discover(p, &uses, false, &mut self.report.work) else {
-            return Ok(());
-        };
-        // Sweep all roots at each depth before exploring more suffixes.
-        // No Cartesian product of region alternatives.
-        let mut plain = None;
-        for pass in [Stage::Constructive, Stage::Search, Stage::Mixed] {
-            if pass > stage {
-                break;
-            }
-            if pass == Stage::Mixed {
-                let Some(f) = discover(p, &uses, true, &mut self.report.work) else {
-                    return Ok(());
-                };
-                plain = Some(std::mem::replace(&mut facts, f));
-            }
-            for i in (0..p.len()).rev() {
-                if !self.report.work.take(Expand, 1) {
-                    return Ok(());
-                }
-                let f = facts[i];
-                if pass == Stage::Constructive && f.route_len >= 2 {
-                    let route = f.route.unwrap();
-                    if !self.report.work.take(Generate, 1) {
-                        return Ok(());
-                    }
-                    let Some((keep, flip)) = route.masks(&mut self.report.work) else {
-                        return Ok(());
-                    };
-                    self.trial(
-                        i,
-                        Plan::Bits {
-                            root: route.root,
-                            keep,
-                            flip,
-                        },
-                    )?;
-                }
-                let mut linear = f.linear;
-                let mut mask = u64::MAX;
-                if pass == Stage::Mixed {
-                    if let And(a, b) = p[i] {
-                        if let Some((j, m)) = split(p, a, b) {
-                            if uses[j] == 1 && m != 0 {
-                                // Keep the observing mask. All higher bits of
-                                // the affine preimage are unconstrained.
-                                linear = facts[j].linear;
-                                mask = m;
-                            }
-                        }
-                    }
-                }
-                let Some(l) = linear else { continue };
-                if let Some(old) = &plain {
-                    if mask == u64::MAX && old[i].linear == linear {
-                        continue;
-                    }
-                }
-                if !self.report.work.take(Bound, 1) {
-                    return Ok(());
-                }
-                let width = 64 - mask.leading_zeros();
-                let shift = l.common_shift();
-                let scale = 1u64 << shift;
-                let factors = match pass {
-                    Stage::Constructive if f.linear_len >= 2 => [scale, 1, 0, 0, 0, 0],
-                    Stage::Search if f.linear_len >= 2 || shift != 0 => {
-                        [scale, 3, 5, 7, 9, u64::MAX]
-                    }
-                    Stage::Mixed if mask != u64::MAX || f.linear_len >= 2 => [1, scale, 0, 0, 0, 0],
-                    _ => continue,
-                };
-                for (j, &s) in factors.iter().enumerate() {
-                    if s == 0 {
-                        break;
-                    }
-                    if !self.report.work.take(Generate, 1) {
-                        return Ok(());
-                    }
-                    if factors[..j].contains(&s) {
-                        continue;
-                    }
-                    if pass == Stage::Search && j == 0 && (s == 1 || f.linear_len >= 2) {
-                        continue;
-                    }
-                    let Some(g) = l.residual(width, s, &mut self.report.work) else {
-                        continue;
-                    };
-                    // Heuristic filter for the exploratory odd factors.
-                    // Avoid a full allocation when no immediate becomes shorter.
-                    if pass == Stage::Search && j > 0 {
-                        if !self.report.work.take(Bound, 3) {
-                            return Ok(());
-                        }
-                        let class = |k: u64| match k {
-                            0 | 1 => 0,
-                            _ if i8::try_from(k as i64).is_ok() => 1,
-                            _ if i32::try_from(k as i64).is_ok() => 2,
-                            _ => 3,
-                        };
-                        if !(0..3).any(|t| class(g.k[t]) < class(l.k[t])) {
-                            continue;
-                        }
-                    }
-                    self.trial(i, Plan::Affine { g, suffix: s, mask })?;
-                }
-            }
-        }
+        explore(p, &uses, stage, self)?;
         if stage == Stage::Global && self.report.work.take(Translate, p.len() + 2 * self.nodes) {
             let q = rebuild(p, &self.plans);
             if self.report.work.take(Lower, 5 * q.len()) {
@@ -438,4 +342,126 @@ impl Prepared {
         report.compilation.transitions = report.work.used();
         Ok(report)
     }
+}
+
+pub(crate) fn explore<S: Sink>(
+    p: &[Ssa],
+    uses: &[usize],
+    stage: Stage,
+    sink: &mut S,
+) -> Result<(), S::Error> {
+    let Some(mut facts) = discover(p, uses, false, sink.work()) else {
+        return Ok(());
+    };
+    // Sweep all roots at each depth before exploring more suffixes.
+    // No Cartesian product of region alternatives.
+    let mut plain = None;
+    for pass in [Stage::Constructive, Stage::Search, Stage::Mixed] {
+        if pass > stage {
+            break;
+        }
+        if pass == Stage::Mixed {
+            let Some(f) = discover(p, uses, true, sink.work()) else {
+                return Ok(());
+            };
+            plain = Some(std::mem::replace(&mut facts, f));
+        }
+        for i in (0..p.len()).rev() {
+            if !sink.work().take(Expand, 1) {
+                return Ok(());
+            }
+            let f = facts[i];
+            if pass == Stage::Constructive && f.route_len >= 2 {
+                let route = f.route.unwrap();
+                if !sink.work().take(Generate, 1) {
+                    return Ok(());
+                }
+                let Some((keep, flip)) = route.masks(sink.work()) else {
+                    return Ok(());
+                };
+                sink.trial(
+                    i,
+                    Plan::Bits {
+                        root: route.root,
+                        keep,
+                        flip,
+                    },
+                )?;
+            }
+            let mut linear = f.linear;
+            let mut mask = u64::MAX;
+            if pass == Stage::Mixed {
+                if let And(a, b) = p[i] {
+                    if let Some((j, m)) = split(p, a, b) {
+                        if uses[j] == 1 && m != 0 {
+                            // Keep the observing mask. All higher bits of
+                            // the affine preimage are unconstrained.
+                            linear = facts[j].linear;
+                            mask = m;
+                        }
+                    }
+                }
+            }
+            let Some(l) = linear else { continue };
+            if let Some(old) = &plain {
+                if mask == u64::MAX && old[i].linear == linear {
+                    continue;
+                }
+            }
+            if !sink.work().take(Bound, 1) {
+                return Ok(());
+            }
+            let width = 64 - mask.leading_zeros();
+            let shift = l.common_shift();
+            let scale = 1u64 << shift;
+            let factors = match pass {
+                Stage::Constructive if f.linear_len >= 2 => [scale, 1, 0, 0, 0, 0, 0, 0],
+                Stage::Search if f.linear_len >= 2 || shift != 0 => {
+                    [scale, l.k[0].max(1), l.k[1].max(1), 3, 5, 7, 9, u64::MAX]
+                }
+                Stage::Mixed if mask != u64::MAX || f.linear_len >= 2 => {
+                    [1, scale, 0, 0, 0, 0, 0, 0]
+                }
+                _ => continue,
+            };
+            for (j, &s) in factors.iter().enumerate() {
+                if s == 0 {
+                    break;
+                }
+                if !sink.work().take(Generate, 1) {
+                    return Ok(());
+                }
+                if factors[..j].contains(&s)
+                    || (pass == Stage::Search
+                        && (s == 1 || i32::try_from(s as i64).is_err() && !s.is_power_of_two()))
+                {
+                    continue;
+                }
+                if pass == Stage::Search && j == 0 && (s == 1 || f.linear_len >= 2) {
+                    continue;
+                }
+                let Some(g) = l.residual(width, s, sink.work()) else {
+                    continue;
+                };
+                // Heuristic filter for the exploratory odd factors.
+                // Avoid a full allocation when no immediate becomes shorter.
+                if pass == Stage::Search && j > 0 {
+                    if !sink.work().take(Bound, 3) {
+                        return Ok(());
+                    }
+                    let class = |k: u64| match k {
+                        0 | 1 => 0,
+                        _ if i8::try_from(k as i64).is_ok() => 1,
+                        _ if i32::try_from(k as i64).is_ok() => 2,
+                        _ => 3,
+                    };
+                    if !(0..3).any(|t| class(g.k[t]) < class(l.k[t])) {
+                        continue;
+                    }
+                }
+                sink.trial(i, Plan::Affine { g, suffix: s, mask })?;
+            }
+        }
+    }
+    Ok(())
 }

@@ -218,3 +218,5 @@ impl Function {
         Ok(all)
     }
 }
+mod opt;
+pub use opt::{optimize, Optimization};

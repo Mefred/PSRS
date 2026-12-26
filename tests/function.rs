@@ -402,3 +402,78 @@ mod native {
         }
     }
 }
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn residuals_across_blocks_and_effect_boundaries() {
+    let f = fun(vec![
+        block(
+            &[Ptr, W, W],
+            vec![
+                Load {
+                    base: 0,
+                    disp: 0,
+                    ty: W,
+                },
+                Binary(Mul, 3, 1),
+                I64(0xabcdeffffffffff0),
+                Binary(Xor, 4, 5),
+                I64(0xabcdeffffffffff0),
+                Binary(Xor, 6, 7),
+                Store {
+                    base: 0,
+                    disp: 0,
+                    value: 8,
+                },
+                Compare(Cond::UnsignedLess, 1, 2),
+            ],
+            Branch {
+                condition: 10,
+                yes: edge(1, &[8, 4, 2]),
+                no: edge(2, &[8]),
+            },
+        ),
+        block(
+            &[W, W, W],
+            vec![
+                I64(0xdeadbeef00000001),
+                Binary(Mul, 0, 3),
+                I64(255),
+                Binary(And, 4, 5),
+                Binary(Add, 6, 1),
+                Binary(Xor, 7, 2),
+            ],
+            Return(8),
+        ),
+        block(&[W], vec![], Return(0)),
+    ]);
+    let mut last = usize::MAX;
+    for budget in [0, 1, 10, 100, 500, 1000, 2000, 10000, usize::MAX] {
+        let r = optimize(&f, budget).unwrap();
+        let code = &r.code.bytes;
+        assert!(r.work.used() <= budget);
+        assert!(code.len() <= last);
+        last = code.len();
+        if budget == usize::MAX {
+            assert!(r.accepted >= 2);
+            assert!(code.len() < r.conventional_bytes)
+        }
+        let m = common::Native::new(code);
+        let call: extern "C" fn(*mut u64, u64, u64) -> u64 = unsafe { std::mem::transmute(m.0) };
+        for a in [0, 1, 255, 1 << 63, u64::MAX] {
+            for b in [0, 2, 0xffffffff, u64::MAX] {
+                let mut x = 0x12345678abcdef01u64;
+                let v = x.wrapping_mul(a);
+                assert_eq!(
+                    call(&mut x, a, b),
+                    if a < b {
+                        v.wrapping_add(v & 255) ^ b
+                    } else {
+                        v
+                    }
+                );
+                assert_eq!(x, v);
+            }
+        }
+    }
+}
