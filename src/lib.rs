@@ -538,6 +538,18 @@ pub mod wide {
     #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
     pub enum Ssa { Arg(u8), Const(u64), Add(usize,usize), Sub(usize,usize), Mul(usize,usize), And(usize,usize), Or(usize,usize), Xor(usize,usize) }
     impl Ssa {
+        // All three passes must agree on which constant can be elided.
+        fn immediate(self, program: &[Ssa]) -> Option<(usize, u64)> {
+            let (a,b) = self.operands()?;
+            let fits = |i:usize| match program[i] {
+                Ssa::Const(c) if c == c as i32 as i64 as u64 ||
+                    matches!(self, Ssa::Mul(..)) && c.is_power_of_two() => Some(c),
+                _ => None,
+            };
+            if let Some(c) = fits(b) { return Some((a,c)); }
+            if matches!(self, Ssa::Sub(..)) { return None; }
+            fits(a).map(|c| (b,c))
+        }
         fn operands(self)->Option<(usize,usize)>{
             match self{Self::Arg(_)|Self::Const(_)=>None,Self::Add(a,b)|Self::Sub(a,b)|Self::Mul(a,b)|Self::And(a,b)|Self::Or(a,b)|Self::Xor(a,b)=>Some((a,b))}
         }
@@ -557,9 +569,7 @@ pub mod wide {
         let mut materialize=vec![false;n];materialize[n-1]=true;
         for &v in program{
             if let Some((a,b))=v.operands(){
-                let fits=|i:usize|matches!(program[i],Ssa::Const(c) if c==c as i32 as i64 as u64||matches!(v,Ssa::Mul(..))&&c.is_power_of_two());
-                if fits(b){materialize[a]=true;}
-                else if !matches!(v,Ssa::Sub(..))&&fits(a){materialize[b]=true;}
+                if let Some((src,_))=v.immediate(program){materialize[src]=true;}
                 else{materialize[a]=true;materialize[b]=true;}
             }
         }
@@ -567,14 +577,25 @@ pub mod wide {
         // Reclaim argument registers after their final ABI read. R11 is scratch.
         let regs=[0u8,10,7,6,2,1,8,9];
         let mut arg_last=[None;6];for (i,v) in program.iter().enumerate(){if let Ssa::Arg(a)=*v{arg_last[a as usize]=Some(i);}}
-        let mut loc=Vec::with_capacity(n);let mut owners=[None;8];let mut slots:Vec<usize>=Vec::new();
+        let mut loc=Vec::with_capacity(n);let mut owners=[None;8];let mut slots=0usize;
+        // Linked lists of spills expiring at each instruction. Avoid scanning
+        // every occupied slot for every spill under high register pressure.
+        let mut expires=vec![None;n+1];
+        let mut next=Vec::new();
+        let mut free=None;
         for i in 0..n{
+            if i>0 {
+                let mut head=expires[i-1];
+                while let Some(slot)=head {
+                    head=next[slot];next[slot]=free;free=Some(slot);
+                }
+            }
             if matches!(program[i],Ssa::Const(_))&&!materialize[i]{loc.push(Location::Reg(11));continue}
             for owner in &mut owners{if owner.is_some_and(|j:usize|last[j]<i){*owner=None;}}
             // Reuse a dying left operand in place. The right operand
             // remains readable, including when both operands alias.
-            if let Some((a,b))=program[i].operands(){
-                let left=if !matches!(program[i],Ssa::Sub(..))&&matches!(program[a],Ssa::Const(c) if c==c as i32 as i64 as u64||matches!(program[i],Ssa::Mul(..))&&c.is_power_of_two())&&!matches!(program[b],Ssa::Const(c) if c==c as i32 as i64 as u64||matches!(program[i],Ssa::Mul(..))&&c.is_power_of_two()){b}else{a};
+            if let Some((a,_))=program[i].operands(){
+                let left=program[i].immediate(program).map_or(a,|(src,_)|src);
                 if last[left]==i{if let Location::Reg(r)=loc[left]{
                     if r!=11{
                     let k=regs.iter().position(|&v|v==r).unwrap();
@@ -583,12 +604,15 @@ pub mod wide {
             }
             if let Some(r)=owners.iter().enumerate().position(|(r,o)|o.is_none()&&(r<2||arg_last[r-2].is_none_or(|j|j<=i))){owners[r]=Some(i);loc.push(Location::Reg(regs[r]));}
             else{
-                let slot=if let Some(k)=slots.iter().position(|&j|last[j]<i){slots[k]=i;k}else{slots.push(i);slots.len()-1};
+                let slot=if let Some(k)=free { free=next[k];k }
+                    else { slots+=1;next.push(None);slots-1 };
+                next[slot]=expires[last[i]];
+                expires[last[i]]=Some(slot);
                 if slot>i32::MAX as usize/8-1{return Err(ProgramError::InvalidReference)}
                 loc.push(Location::Stack((slot*8) as u32));
             }
         }
-        let frame=(slots.len()*8) as u32;
+        let frame=(slots*8) as u32;
         let mut p=Vec::new();
         if frame!=0{if frame<=127{p.extend([0x48,0x83,0xec,frame as u8]);}else{p.extend([0x48,0x81,0xec]);p.extend(frame.to_le_bytes());}}
         fn mov(p:&mut Vec<u8>,dst:u8,src:u8){if dst!=src{p.extend([0x48|((src>>3)<<2)|(dst>>3),0x89,0xc0|((src&7)<<3)|(dst&7)]);}}
@@ -604,10 +628,7 @@ pub mod wide {
                     let (a,b)=v.operands().unwrap();
                     // Immediate operands are legal only when the full
                     // 64-bit value equals the sign-extended encoding.
-                    let imm=if let Ssa::Const(c)=program[b]{Some((a,c))}
-                        else if !matches!(v,Ssa::Sub(..)){if let Ssa::Const(c)=program[a]{Some((b,c))}else{None}}else{None};
-                    if let Some((src,c))=imm{
-                        if c==(c as i32 as i64 as u64)||matches!(v,Ssa::Mul(..))&&c.is_power_of_two(){
+                    if let Some((src,c))=v.immediate(program){
                             load(&mut p,dst,loc[src]);
                             let short=c==(c as i8 as i64 as u64);
                             // Local encoding-aware residual: a power-of-two
@@ -632,7 +653,6 @@ pub mod wide {
                             }
                             if short{p.push(c as u8)}else{p.extend((c as u32).to_le_bytes());}
                             save(&mut p,loc[i],dst);continue
-                        }
                     }
                     load(&mut p,dst,loc[a]);
                     let op=match v{Ssa::Add(..)=>0x03,Ssa::Sub(..)=>0x2b,Ssa::And(..)=>0x23,Ssa::Or(..)=>0x0b,Ssa::Xor(..)=>0x33,Ssa::Mul(..)=>0xaf,_=>unreachable!()};

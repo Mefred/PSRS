@@ -597,3 +597,32 @@ fn native_nonlinear_affine_regions(){
   }
  }
 }
+
+#[test]
+fn native_constant_pairs() {
+    use psrs::wide::{compile_ssa, Ssa::*};
+    for a in [1u64, 7, 1 << 40, u64::MAX] {
+        for b in [0x80000000, 0x123456789abcdef0, 1 << 63] {
+            for (op, expected) in [
+                (Add(0, 1), a.wrapping_add(b)),
+                (Sub(0, 1), a.wrapping_sub(b)),
+                (Mul(0, 1), a.wrapping_mul(b)),
+                (And(0, 1), a & b),
+                (Or(0, 1), a | b),
+                (Xor(0, 1), a ^ b),
+            ] {
+                let code = compile_ssa(&[Const(a), Const(b), op]).unwrap();
+                unsafe {
+                    let mem = mmap(std::ptr::null_mut(), 4096, 3, 0x22, -1, 0);
+                    assert_ne!(mem as isize, -1);
+                    std::ptr::copy_nonoverlapping(code.as_ptr(), mem.cast::<u8>(), code.len());
+                    assert_eq!(mprotect(mem, 4096, 5), 0);
+                    let f: extern "C" fn() -> u64 = std::mem::transmute(mem);
+                    let actual = f();
+                    assert_eq!(munmap(mem, 4096), 0);
+                    assert_eq!(actual, expected, "{a} {b} {op:?}");
+                }
+            }
+        }
+    }
+}
