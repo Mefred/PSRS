@@ -105,6 +105,7 @@ pub struct Code {
 struct Info {
     types: Vec<Type>,
     last: Vec<usize>,
+    uses: Vec<usize>,
     calls: Vec<usize>,
 }
 impl Function {
@@ -127,6 +128,7 @@ impl Function {
                 return Err(InvalidType);
             }
             let mut last = vec![0; types.len()];
+            let mut uses = vec![0; types.len() + block.body.len()];
             let mut calls = Vec::new();
             for op in &block.body {
                 let i = types.len();
@@ -134,6 +136,7 @@ impl Function {
                     if x >= i || types[x] == Unit {
                         return Err(InvalidRef);
                     }
+                    uses[x] += 1;
                     last[x] = i;
                     Ok(types[x])
                 };
@@ -184,6 +187,7 @@ impl Function {
                 if t == Unit {
                     return Err(InvalidRef);
                 }
+                uses[x] += 1;
                 last[x] = types.len();
                 Ok(t)
             };
@@ -213,7 +217,12 @@ impl Function {
                     }
                 }
             }
-            all.push(Info { types, last, calls });
+            all.push(Info {
+                types,
+                last,
+                uses,
+                calls,
+            });
         }
         Ok(all)
     }

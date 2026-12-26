@@ -10,6 +10,7 @@ use Loc::*;
 struct Allocation {
     places: Vec<Loc>,
     slots: usize,
+    immediate: Vec<Option<i32>>,
 }
 
 /// Each edge explicitly names the live-ins. Reserve identical parameter
@@ -18,6 +19,29 @@ struct Allocation {
 fn allocate(b: &Block, info: &Info) -> Allocation {
     let n = info.types.len();
     let mut owners = [None; 7];
+    // Attach a single-use literal to the consuming instruction. The same
+    // decision controls lifetime allocation and actual emission. Do not
+    // silently sign-extend a positive u64 above i32::MAX.
+    let mut immediate = vec![None; n];
+    let mut folded = vec![false; n];
+    for (j, op) in b.body.iter().enumerate() {
+        let x = match *op {
+            Inst::Binary(_, _, x) | Inst::Compare(_, _, x) | Inst::Offset { bytes: x, .. } => x,
+            _ => continue,
+        };
+        if x < b.params.len() || info.uses[x] != 1 {
+            continue;
+        }
+        let k = match b.body[x - b.params.len()] {
+            Inst::I32(c) => Some(c as i32),
+            Inst::I64(c) => i32::try_from(c as i64).ok(),
+            _ => None,
+        };
+        if k.is_some() {
+            immediate[j + b.params.len()] = k;
+            folded[x] = true;
+        }
+    }
     let mut places = Vec::with_capacity(n);
     let mut slots = 0;
     let mut free = Vec::new();
@@ -29,6 +53,11 @@ fn allocate(b: &Block, info: &Info) -> Allocation {
         }
         while calls.peek().is_some_and(|&c| c <= i) {
             calls.next();
+        }
+        if folded[i] || info.types[i] == Type::Unit {
+            // No register owner: this value can never be read as a location.
+            places.push(Reg(0));
+            continue;
         }
         let across = calls.peek().is_some_and(|&c| c < info.last[i]);
         let reg = if across {
@@ -61,7 +90,11 @@ fn allocate(b: &Block, info: &Info) -> Allocation {
             places.push(Slot(slot));
         }
     }
-    Allocation { places, slots }
+    Allocation {
+        places,
+        slots,
+        immediate,
+    }
 }
 
 fn rex(p: &mut Vec<u8>, wide: bool, r: u8, b: u8) {
@@ -179,9 +212,52 @@ fn cc(c: Cond) -> u8 {
         Cond::UnsignedLess => 2,
     }
 }
-fn body(p: &mut Vec<u8>, b: &Block, info: &Info, l: &[Loc]) -> Option<u8> {
+fn literal(p: &mut Vec<u8>, wide: bool, d: u8, op: &Inst, k: i32) {
+    use Bin::*;
+    let short = i8::try_from(k).is_ok();
+    if matches!(op, Inst::Compare(..)) && k == 0 {
+        rr(p, &[0x85], wide, d, d);
+        return;
+    }
+    let ext = match op {
+        Inst::Binary(Sub, ..) => 5,
+        Inst::Binary(And, ..) => 4,
+        Inst::Binary(Or, ..) => 1,
+        Inst::Binary(Xor, ..) => 6,
+        Inst::Compare(..) => 7,
+        _ => 0,
+    };
+    if matches!(op, Inst::Binary(Mul, ..)) {
+        rex(p, wide, d, d);
+        p.extend([
+            if short { 0x6b } else { 0x69 },
+            0xc0 | ((d & 7) << 3) | (d & 7),
+        ]);
+    } else if (ext == 0 || ext == 5) && matches!(k, -1 | 1) {
+        // SSA flags are dead unless produced by an explicit comparison.
+        rex(p, wide, 0, d);
+        p.extend([
+            0xff,
+            0xc0 | (d & 7) | if (k < 0) ^ (ext == 5) { 8 } else { 0 },
+        ]);
+        return;
+    } else {
+        rex(p, wide, 0, d);
+        p.extend([if short { 0x83 } else { 0x81 }, 0xc0 | (ext << 3) | (d & 7)]);
+    }
+    if short {
+        p.push(k as u8)
+    } else {
+        p.extend(k.to_le_bytes())
+    }
+}
+fn body(p: &mut Vec<u8>, b: &Block, info: &Info, allocation: &Allocation) -> Option<u8> {
+    let l = &allocation.places;
     for (j, op) in b.body.iter().enumerate() {
         let i = b.params.len() + j;
+        if l[i] == Reg(0) && matches!(op, Inst::I64(_) | Inst::I32(_)) {
+            continue;
+        }
         let d = match l[i] {
             Reg(r) => r,
             Slot(_) => 0,
@@ -200,13 +276,21 @@ fn body(p: &mut Vec<u8>, b: &Block, info: &Info, l: &[Loc]) -> Option<u8> {
                     _ => &[0x03],
                 };
                 copy(p, Reg(d), l[a]);
-                let s = reg(p, l[x], 11);
-                rr(p, opcode, wide, d, s);
+                if let Some(k) = allocation.immediate[i] {
+                    literal(p, wide, d, op, k)
+                } else {
+                    let s = reg(p, l[x], 11);
+                    rr(p, opcode, wide, d, s);
+                }
             }
             Inst::Compare(c, a, x) => {
                 let r = reg(p, l[a], 0);
-                let s = reg(p, l[x], 11);
-                rr(p, &[0x3b], info.types[a] == Type::I64, r, s);
+                if let Some(k) = allocation.immediate[i] {
+                    literal(p, info.types[a] == Type::I64, r, op, k)
+                } else {
+                    let s = reg(p, l[x], 11);
+                    rr(p, &[0x3b], info.types[a] == Type::I64, r, s);
+                }
                 // Only consume flags immediately. A forwarded Boolean needs
                 // a materialized value even if it also controls this branch.
                 if let Exit::Branch { condition, yes, no } = &b.exit {
@@ -376,7 +460,7 @@ pub fn compile(f: &Function) -> Result<Code, Error> {
         labels.push(parts.len());
         let l = &alloc[i].places;
         let mut p = Vec::new();
-        let flags = body(&mut p, b, &info[i], l);
+        let flags = body(&mut p, b, &info[i], &alloc[i]);
         let edge = |p: &mut Vec<u8>, e: &Edge| {
             parallel(
                 p,

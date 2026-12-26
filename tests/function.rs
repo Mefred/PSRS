@@ -477,3 +477,60 @@ fn residuals_across_blocks_and_effect_boundaries() {
         }
     }
 }
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn immediate_widths_and_extended_registers() {
+    for k in [
+        0,
+        1,
+        u64::MAX,
+        127,
+        128,
+        0x7fffffff,
+        0x80000000,
+        0xffffffff,
+        0xffffffff80000000,
+        0xffffffffffffff80,
+        1 << 63,
+    ] {
+        for op in [Add, Sub, Mul, And, Or, Xor] {
+            for narrow in [true, false] {
+                let ty = if narrow { D } else { W };
+                let literal = if narrow { I32(k as u32) } else { I64(k) };
+                let mut ops = vec![literal, Binary(op, 5, 6)];
+                if narrow {
+                    ops.push(Extend {
+                        value: 7,
+                        signed: false,
+                    });
+                }
+                let index = 5 + ops.len();
+                let f = fun(vec![block(&[ty; 6], ops, Return(index))]);
+                for code in [compile(&f).unwrap(), optimize(&f, 4096).unwrap().code] {
+                    let m = common::Native::new(&code.bytes);
+                    let call: extern "C" fn(u64, u64, u64, u64, u64, u64) -> u64 =
+                        unsafe { std::mem::transmute(m.0) };
+                    for x in [0u64, 1, 1 << 63, 0xdeadbeef87654321, u64::MAX] {
+                        let expected = match op {
+                            Add => x.wrapping_add(k),
+                            Sub => x.wrapping_sub(k),
+                            Mul => x.wrapping_mul(k),
+                            And => x & k,
+                            Or => x | k,
+                            Xor => x ^ k,
+                        };
+                        assert_eq!(
+                            call(0, 0, 0, 0, 0, x),
+                            if narrow {
+                                expected as u32 as u64
+                            } else {
+                                expected
+                            }
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

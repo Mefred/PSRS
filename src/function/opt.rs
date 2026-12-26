@@ -166,7 +166,7 @@ impl Sink for Context<'_> {
         // Reserve typed analysis, allocation, emission, and a worst-case
         // layout scan per edge widening. At most three pieces per block.
         let pieces = 3 * blocks + 1;
-        let cost = (4 * n).saturating_add(pieces.saturating_mul(2 * pieces + 4));
+        let cost = (5 * n).saturating_add(pieces.saturating_mul(2 * pieces + 4));
         if !self.work().take(Lower, cost) {
             self.plans[i] = old;
             return Ok(());
