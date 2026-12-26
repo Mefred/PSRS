@@ -46,3 +46,9 @@ jobs:
         with:
           name: psrs-ssa-comparison
           path: ssa.csv
+      - run: cargo build --release --example study
+      - run: python3 benchmarks/study.py --out study
+      - uses: actions/upload-artifact@v4
+        with:
+          name: psrs-whole-function-study
+          path: study/
